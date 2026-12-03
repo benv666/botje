@@ -843,12 +843,12 @@ func (m *Module) cbStroom(d *cmd.Data) bool {
 		return true
 	}
 	// "!stroom 120": graph width for this reply only (Bram: "add an
-	// option to make it wider"). Clamped: below minWidth nothing
-	// readable fits, and graph() also keeps every row under the IRC
-	// line limit whatever is asked. Anything else is ignored.
+	// option to make it wider"). No clamp needed: graph() falls back to
+	// hours when nothing fits and keeps every row under the IRC line
+	// limit whatever is asked. Anything else is ignored.
 	width := m.ctx.Conf.Int("stroom_graph_width")
 	if n, err := strconv.Atoi(arg); err == nil {
-		width = min(max(n, minWidth), maxWidth)
+		width = n
 	}
 	if _, ok := m.current(); ok {
 		m.reply(channel, width)
@@ -1016,9 +1016,6 @@ var steps = []struct {
 // row is garbage. Each bar is 3 bytes of UTF-8 plus color codes, so a
 // wide graph hits this long before the column width does.
 const maxRowBytes = 400
-
-// graph widths a user may ask for with "!stroom <breedte>".
-const minWidth, maxWidth = 30, 400
 
 // graph renders [from, to) as graphRows rows of sparkline colored by
 // price level with the range on the right, then an axis with a label

@@ -902,7 +902,11 @@ func TestStroomWidthArgument(t *testing.T) {
 	if got := f.take(); barsOf(got) != 48 {
 		t.Fatalf("!stroom = %d bars", barsOf(got))
 	}
-	f.msg("#bvs", "!stroom 5") // clamped up to 30: hours
+	f.msg("#bvs", "!stroom 100") // 96 bars fit, 96 + " €0,60" does not
+	if got := f.take(); barsOf(got) != 48 {
+		t.Fatalf("!stroom 100 = %d bars", barsOf(got))
+	}
+	f.msg("#bvs", "!stroom 5") // nothing fits: hours
 	if got := f.take(); barsOf(got) != 24 {
 		t.Fatalf("!stroom 5 = %d bars", barsOf(got))
 	}
