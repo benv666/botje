@@ -46,9 +46,11 @@
 // # Display
 //
 // !stroom: a summary line (current quarter, today's and tomorrow's
-// range), a 2-row sparkline of HOURLY averages from the current hour to
-// the end of the known data (36 hours max, quarters would be 140 chars
-// wide), an hour axis, and the 30-day statistics. The graph is the main
+// range), a 2-row sparkline from today 00:00 (or the first stored
+// quarter, on the bot's first day: the API has no history) to the end
+// of the known data, at the finest resolution that fits 48 bars
+// (quarter, half hour or hour, see graph), an axis with a ^ under now,
+// and the 30-day statistics. The graph is the main
 // event (Bram: "the graph is the most important part"). Prices are the
 // all-in price, the market price is shown next to the current one.
 //
@@ -925,7 +927,7 @@ func (m *Module) render() []string {
 		line += " | morgen nog niet bekend (rond 13:00)"
 	}
 	out := []string{line}
-	out = append(out, m.graph(now.Truncate(time.Hour).Unix(), math.MaxInt64, base, sigma)...)
+	out = append(out, m.graph(today.Unix(), math.MaxInt64, base, sigma)...)
 
 	if base.ready() {
 		out = append(out, fmt.Sprintf("30 dagen: gem %s ±%s, laagst %s (%s %s), hoogst %s (%s %s)",
@@ -941,23 +943,24 @@ func (m *Module) render() []string {
 	return out
 }
 
-// hourly averages the stored prices per hour from from (an hour
-// start) up to to or the last known quarter, whichever is first.
-func (m *Module) hourly(from, to int64) (values []float64, hours []int64) {
+// buckets averages the stored prices per step seconds from from (a
+// step boundary) up to to or the last known quarter, whichever is
+// first. Leading empty buckets are skipped (no data before the bot
+// started); empty buckets after that carry the previous value (a null
+// hour mid-list on a source outage must not cut the graph off).
+func (m *Module) buckets(from, to, step int64) (values []float64, starts []int64) {
 	last := int64(math.MinInt64)
 	for t := range m.prices {
 		last = max(last, t)
 	}
-	for h := from; h < to && h <= last; h += 3600 {
-		qs := m.between(h, h+3600)
+	for b := from; b < to && b <= last; b += step {
+		qs := m.between(b, b+step)
 		if len(qs) == 0 {
-			// a null hour mid-list (source outage): carry the previous
-			// value instead of cutting the graph off there
 			if len(values) == 0 {
 				continue
 			}
 			values = append(values, values[len(values)-1])
-			hours = append(hours, h)
+			starts = append(starts, b)
 			continue
 		}
 		sum := 0.0
@@ -965,16 +968,44 @@ func (m *Module) hourly(from, to int64) (values []float64, hours []int64) {
 			sum += q.Price
 		}
 		values = append(values, sum/float64(len(qs)))
-		hours = append(hours, h)
+		starts = append(starts, b)
 	}
-	return values, hours
+	return values, starts
 }
 
-// graph renders hourly averages over [from, to): graphRows rows of
-// sparkline colored by price level, the range on the right, then an
-// hour axis.
+// hourly is buckets per hour: what the digest judges.
+func (m *Module) hourly(from, to int64) ([]float64, []int64) {
+	return m.buckets(from, to, 3600)
+}
+
+// steps are the graph resolutions, finest first, with the axis
+// wording. graph picks the finest that fits maxBars: quarters for up to
+// 12h, half hours for a day, hours once tomorrow is known. 48 bars plus
+// the price label stay under ~60 columns, so narrow clients do not wrap
+// a graph row (a wrapped row is unreadable); Bram's first look at the
+// fixed-hourly-from-now version: "where is the rest of the graph, and a
+// bunch of extra chars before eol".
+var steps = []struct {
+	sec  int64
+	name string
+}{{quarterSec, "per kwartier"}, {1800, "per half uur"}, {3600, "per uur"}}
+
+const maxBars = 48
+
+// graph renders [from, to) as graphRows rows of sparkline colored by
+// price level with the range on the right, then an axis with a label
+// every 6 hours and a ^ under the bar holding now.
 func (m *Module) graph(from, to int64, base stats, sigma float64) []string {
-	values, hours := m.hourly(from, to)
+	var values []float64
+	var starts []int64
+	var st = steps[len(steps)-1]
+	for _, s := range steps {
+		values, starts = m.buckets(from-from%s.sec, to, s.sec)
+		st = s
+		if len(values) <= maxBars {
+			break
+		}
+	}
 	if len(values) == 0 {
 		return nil
 	}
@@ -992,12 +1023,13 @@ func (m *Module) graph(from, to int64, base stats, sigma float64) []string {
 	rows[0] += "{/} " + euro(hi)
 	rows[len(rows)-1] += "{/} " + euro(lo)
 
-	// axis: every 6th hour, plus the start unless a 6th-hour label sits
-	// too close to it (at 22:xx the start label used to eat the "00")
+	// labels on whole hours divisible by 6, plus the start unless a
+	// 6-hour label sits too close to it (at 22:xx it ate the "00")
 	axis := []rune(strings.Repeat(" ", len(values)+2))
 	var at []int
-	for i, h := range hours {
-		if time.Unix(h, 0).In(m.loc()).Hour()%6 == 0 {
+	for i, b := range starts {
+		t := time.Unix(b, 0).In(m.loc())
+		if t.Minute() == 0 && t.Hour()%6 == 0 {
 			at = append(at, i)
 		}
 	}
@@ -1005,9 +1037,19 @@ func (m *Module) graph(from, to int64, base stats, sigma float64) []string {
 		at = append([]int{0}, at...)
 	}
 	for _, i := range at {
-		copy(axis[i:], []rune(fmt.Sprintf("%02d", time.Unix(hours[i], 0).In(m.loc()).Hour())))
+		copy(axis[i:], []rune(fmt.Sprintf("%02d", time.Unix(starts[i], 0).In(m.loc()).Hour())))
 	}
-	return append(rows, "{c}"+strings.TrimRight(string(axis), " ")+"{/} uur (uurgemiddelde)")
+	// now marker, only where it does not overwrite a label
+	now := m.now().Unix()
+	for i, b := range starts {
+		if now >= b && now < b+st.sec {
+			if axis[i] == ' ' {
+				axis[i] = '^'
+			}
+			break
+		}
+	}
+	return append(rows, "{c}"+strings.TrimRight(string(axis), " ")+"{/} "+st.name)
 }
 
 func meanSD(vs []float64) (mean, sd float64) {

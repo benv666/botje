@@ -239,9 +239,10 @@ func TestStroomReply(t *testing.T) {
 	if !strings.HasSuffix(got[2], "€0,51") {
 		t.Fatalf("graph bottom row = %q", got[2])
 	}
-	// hours 09..23 = 15 bars; labels at 09 (start), then every 6th
-	// hour: 12 under bar 3, 18 under bar 9
-	if !strings.HasPrefix(got[3], "#bvs|{c}09 12    18{/}") {
+	// 09:00..24:00 = 15h: 60 quarters is too wide, 30 half hours fit;
+	// 09 (start), 12 under bar 6, 18 under bar 18. Now (09:05) is bar 0,
+	// under the 09 label, so no ^ there
+	if !strings.HasPrefix(got[3], "#bvs|{c}09    12          18{/} per half uur") {
 		t.Fatalf("axis = %q", got[3])
 	}
 	if !strings.Contains(got[4], "Nog 7 dag(en) meten") {
@@ -627,7 +628,7 @@ func TestWarmupNeverNegative(t *testing.T) {
 
 func TestGraphCarriesGapAndMidnightLabel(t *testing.T) {
 	// 22:00-23:00 known, 23:00 hour null (outage), 00:00-02:00 known:
-	// four bars, not one; the axis keeps the 00
+	// 4h = 16 quarter bars, the gap carried, not cut off
 	prices := cat(repeat(0.3, 4), repeat(0.5, 8))
 	b := body(at(22, 0), prices...)
 	var r map[string]any
@@ -642,12 +643,11 @@ func TestGraphCarriesGapAndMidnightLabel(t *testing.T) {
 	f.msg("#bvs", "!stroom")
 	got := f.take()
 	bars := format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])
-	if n := len([]rune(bars)); n != 4 {
-		t.Fatalf("graph has %d bars, want 4: %q", n, got[1:3])
+	if n := len([]rune(bars)); n != 16 {
+		t.Fatalf("graph has %d bars, want 16: %q", n, got[1:3])
 	}
-	// 22 at index 0 would collide with 00 at index 2: 00 wins
-	if !strings.HasPrefix(got[3], "#bvs|{c}  00{/}") {
-		t.Fatalf("midnight label lost: %q", got[3])
+	if !strings.HasPrefix(got[3], "#bvs|{c}22      00{/} per kwartier") {
+		t.Fatalf("axis = %q", got[3])
 	}
 }
 
@@ -724,7 +724,7 @@ func TestDigestOnWeirdTomorrow(t *testing.T) {
 	if n := len(alerts(sent)); n != 4 {
 		t.Fatalf("want 4 digest lines, got %q", alerts(sent))
 	}
-	if !strings.HasPrefix(alerts(sent)[3], "#stroom|{c}00    06    12    18") {
+	if !strings.HasPrefix(alerts(sent)[3], "#stroom|{c}00          06          12          18{/} per half uur") {
 		t.Fatalf("axis = %q", alerts(sent)[3])
 	}
 	f.advance(time.Hour) // more polls: once per day
@@ -802,5 +802,67 @@ func TestDigestJudgedOncePerDay(t *testing.T) {
 	f.advance(16 * time.Minute)
 	if got := digests(f.take()); len(got) != 0 {
 		t.Fatalf("re-judged tomorrow: %q", got)
+	}
+}
+
+// storeDay writes stored quarters at price p from from until to.
+func storeDay(t *testing.T, store storage.Store, from, to time.Time, p float64) {
+	t.Helper()
+	rows := map[string][]quarter{}
+	for ts := from.Unix(); ts < to.Unix(); ts += quarterSec {
+		day := time.Unix(ts, 0).In(ams).Format("2006-01-02")
+		rows[day] = append(rows[day], quarter{From: ts, Price: p})
+	}
+	for d, qs := range rows {
+		if err := store.Put("stroom", "day "+d, qs); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestGraphWholeDayWithNowMarker(t *testing.T) {
+	// the morning was stored by earlier polls; the API only returns
+	// from now. The graph covers the whole day, not just what is left
+	store := storage.NewMemory()
+	storeDay(t, store, at(0, 0), at(15, 0), 0.3)
+	f := newFixture(t, store, at(15, 5), response{200, body(at(15, 0), repeat(0.6, 36)...), ""})
+	f.msg("#bvs", "!stroom")
+	got := f.take()
+	bars := format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])
+	if n := len([]rune(bars)); n != 48 {
+		t.Fatalf("whole day = %d half-hour bars, want 48: %q", n, got[1:3])
+	}
+	// labels at 00/06/12/18 (bars 0/12/24/36), now 15:05 = bar 30
+	want := "#bvs|{c}00          06          12    ^     18{/} per half uur"
+	if got[3] != want {
+		t.Fatalf("axis =\n%q\nwant\n%q", got[3], want)
+	}
+}
+
+func TestGraphTodayAndTomorrowHourly(t *testing.T) {
+	// 48h known: half hours would be 96 bars, so hours
+	store := storage.NewMemory()
+	storeDay(t, store, at(0, 0), at(14, 0), 0.3)
+	f := newFixture(t, store, at(14, 5), response{200, body(at(14, 0), repeat(0.5, 34*4)...), ""})
+	f.msg("#bvs", "!stroom")
+	got := f.take()
+	bars := format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])
+	if n := len([]rune(bars)); n != 48 {
+		t.Fatalf("two days = %d bars, want 48 hourly: %q", n, got[1:3])
+	}
+	if !strings.HasSuffix(got[3], "{/} per uur") || !strings.Contains(got[3], "    12^   18    00") {
+		t.Fatalf("axis = %q", got[3])
+	}
+}
+
+func TestGraphStartLabelYieldsToMidnight(t *testing.T) {
+	// 22:00 today to the end of tomorrow = 26h: 52 half hours, so hours;
+	// the 22 start label would collide with 00 at bar 2: 00 wins and the
+	// now marker takes bar 0
+	f := newFixture(t, storage.NewMemory(), at(22, 10), response{200, body(at(22, 0), repeat(0.4, 26*4)...), ""})
+	f.msg("#bvs", "!stroom")
+	got := f.take()
+	if !strings.HasPrefix(got[3], "#bvs|{c}^ 00    06") {
+		t.Fatalf("axis = %q", got[3])
 	}
 }
