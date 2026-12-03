@@ -1,5 +1,7 @@
 # go-botje
 
+**Moved to https://git.winnipeg.nl/owlict/botje on 2026-12-03. This repository is archived.**
+
 Ground-up Go rewrite of botje, the Perl IRC bot from ~2007 that runs as
 nick **hoer** on the Junerules irc server. Goal: single Go binary,
 functional parity or better. Design and progress live in
