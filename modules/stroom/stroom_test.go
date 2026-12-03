@@ -770,8 +770,10 @@ func TestNoDigestWhenNormalIncompleteOrWarmup(t *testing.T) {
 	if d := digests(f.take()); len(d) != 1 {
 		t.Fatalf("digest after completion = %q", d)
 	}
-	// warmup: no baseline, no digest
-	f = newFixture(t, storage.NewMemory(), at(13, 5), response{200, tomorrowBody(0.9, 140), ""})
+	// warmup: 2 days of history has a real sd but is no baseline yet
+	short := storage.NewMemory()
+	seedHistory(t, short, at(13, 0), 2)
+	f = newFixture(t, short, at(13, 5), response{200, tomorrowBody(0.9, 140), ""})
 	if got := digests(f.take()); len(got) != 0 {
 		t.Fatalf("digest during warmup: %q", got)
 	}
@@ -786,5 +788,19 @@ func TestDigestWaitsUntilJoined(t *testing.T) {
 	f.advance(time.Minute)
 	if d := digests(f.take()); len(d) != 1 {
 		t.Fatalf("pending digest = %q", d)
+	}
+}
+
+func TestDigestJudgedOncePerDay(t *testing.T) {
+	// tomorrow judged normal when published; a later revision does not
+	// reopen the question (one decision per day, no 23:00 surprise post)
+	store := storage.NewMemory()
+	seedHistory(t, store, at(13, 0), 8)
+	f := newFixture(t, store, at(13, 5), response{200, tomorrowBody(0.33, 140), ""})
+	f.take()
+	f.resp = response{200, tomorrowBody(0.37, 140), ""}
+	f.advance(16 * time.Minute)
+	if got := digests(f.take()); len(got) != 0 {
+		t.Fatalf("re-judged tomorrow: %q", got)
 	}
 }
