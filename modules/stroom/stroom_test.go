@@ -645,7 +645,22 @@ func TestGraphCarriesGapAndMidnightLabel(t *testing.T) {
 	if n := len([]rune(bars)); n != 4 {
 		t.Fatalf("graph has %d bars, want 4: %q", n, got[1:3])
 	}
-	if !strings.Contains(got[3], "00") {
+	// 22 at index 0 would collide with 00 at index 2: 00 wins
+	if !strings.HasPrefix(got[3], "#bvs|{c}  00{/}") {
 		t.Fatalf("midnight label lost: %q", got[3])
+	}
+}
+
+func TestUnreachableWholeBlockStaysSilent(t *testing.T) {
+	// never in #stroom while the block ran: joining afterwards must not
+	// announce a block that is already over
+	prices := cat(repeat(0.2, 2), repeat(-0.1, 2), repeat(0.9, 8))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""}, notJoined)
+	f.advance(30 * time.Minute) // 09:35, block 09:30-10:00... still on
+	f.advance(30 * time.Minute) // 10:05, over
+	f.joined = true
+	f.advance(2 * time.Minute)
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("announced a finished block: %q", got)
 	}
 }
