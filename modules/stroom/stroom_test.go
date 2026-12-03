@@ -3,6 +3,7 @@ package stroom
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -883,5 +884,94 @@ func TestGraphWidthConf(t *testing.T) {
 		if n := utf8.RuneCountInString(format.Strip(strings.TrimPrefix(l, "#bvs|"))); n > 80 {
 			t.Fatalf("row is %d columns: %q", n, l)
 		}
+	}
+}
+
+func TestStroomWidthArgument(t *testing.T) {
+	store := storage.NewMemory()
+	storeDay(t, store, at(0, 0), at(15, 0), 0.3)
+	f := newFixture(t, store, at(15, 5), response{200, body(at(15, 0), repeat(0.6, 36)...), ""})
+	barsOf := func(got []string) int {
+		return len([]rune(format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])))
+	}
+	f.msg("#bvs", "!stroom 120") // quarters fit a full day
+	if got := f.take(); barsOf(got) != 96 {
+		t.Fatalf("!stroom 120 = %d bars", barsOf(got))
+	}
+	f.msg("#bvs", "!stroom") // conf default again
+	if got := f.take(); barsOf(got) != 48 {
+		t.Fatalf("!stroom = %d bars", barsOf(got))
+	}
+	f.msg("#bvs", "!stroom 5") // clamped up to 30: hours
+	if got := f.take(); barsOf(got) != 24 {
+		t.Fatalf("!stroom 5 = %d bars", barsOf(got))
+	}
+	f.msg("#bvs", "!stroom banaan") // ignored
+	if got := f.take(); barsOf(got) != 48 {
+		t.Fatalf("!stroom banaan = %d bars", barsOf(got))
+	}
+}
+
+func TestWideGraphStaysUnderLineLimit(t *testing.T) {
+	// 48h of alternating cheap/expensive quarters: every bar changes
+	// color, the worst case for wire bytes. Asking for 400 columns must
+	// still give rows the core will not split
+	store := storage.NewMemory()
+	seedHistory(t, store, at(0, 0), 8)
+	var ps []float64
+	for i := 0; i < 34*4; i++ {
+		ps = append(ps, []float64{0.1, 0.5}[i%2])
+	}
+	f := newFixture(t, store, at(14, 5), response{200, body(at(14, 0), ps...), ""})
+	f.take()
+	f.msg("#bvs", "!stroom 400")
+	got := f.take()
+	for _, l := range got[1:3] {
+		row := strings.TrimPrefix(l, "#bvs|")
+		if len(row) > maxRowBytes || len(format.ToIRC(row)) > maxRowBytes {
+			t.Fatalf("row is %d bytes tagged, %d on the wire", len(row), len(format.ToIRC(row)))
+		}
+	}
+	if n := len([]rune(format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0]))); n < 48 {
+		t.Fatalf("byte guard collapsed the graph to %d bars", n)
+	}
+}
+
+func TestDigestUnknownHour(t *testing.T) {
+	// tomorrow's 00:00 hour is null at the source: the digest must judge
+	// the hours it has, not choke on the unknown one
+	store := storage.NewMemory()
+	seedHistory(t, store, at(13, 0), 8)
+	ps := repeat(0.25, 11*4+24*4)
+	for i := 11 * 4; i < 12*4; i++ {
+		ps[i] = math.NaN()
+	}
+	ps[11*4+18*4], ps[11*4+18*4+1], ps[11*4+18*4+2], ps[11*4+18*4+3] = 0.37, 0.37, 0.37, 0.37
+	var es []map[string]any
+	for i, p := range ps {
+		from := at(13, 0).Add(time.Duration(i) * 15 * time.Minute)
+		e := map[string]any{"from": from.Format(time.RFC3339), "till": from.Add(15 * time.Minute).Format(time.RFC3339), "price": nil}
+		if !math.IsNaN(p) {
+			e["price"] = p
+		}
+		es = append(es, e)
+	}
+	b, _ := json.Marshal(map[string]any{"prices": es})
+	f := newFixture(t, store, at(13, 5), response{200, string(b), ""})
+	if d := digests(f.take()); len(d) != 1 || !strings.Contains(d[0], "hoogst €0,37 om 18:00") {
+		t.Fatalf("digest = %q", d)
+	}
+}
+
+func TestAxisSuffixDroppedWhenFull(t *testing.T) {
+	// 00:00-18:15 = 73 quarters + label fits 80, but the axis ends with
+	// the 18 label at column 74: "per kwartier" would push it to 87
+	store := storage.NewMemory()
+	storeDay(t, store, at(0, 0), at(18, 15), 0.3)
+	f := newFixture(t, store, at(18, 5), response{}) // API down, stored data only
+	f.msg("#bvs", "!stroom")
+	got := f.take()
+	if !strings.HasSuffix(got[3], "18{/}") {
+		t.Fatalf("axis = %q", got[3])
 	}
 }
