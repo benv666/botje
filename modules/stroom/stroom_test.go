@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go-botje/internal/bus"
 	"go-botje/internal/conf"
@@ -233,16 +234,22 @@ func TestStroomReply(t *testing.T) {
 			t.Fatalf("summary missing %q: %q", want, got[0])
 		}
 	}
+	if !strings.HasPrefix(format.Strip(got[2]), "#bvs|"+strings.Repeat("?", 18)) {
+		t.Fatalf("unknown morning not marked: %q", got[2])
+	}
+	if !strings.HasPrefix(got[2], "#bvs|{k}?") {
+		t.Fatalf("unknown not dark grey: %q", got[2])
+	}
 	if !strings.Contains(got[1], "▇") && !strings.Contains(got[1], "█") || !strings.HasSuffix(got[1], "€1,26") {
 		t.Fatalf("graph top row = %q", got[1])
 	}
 	if !strings.HasSuffix(got[2], "€0,51") {
 		t.Fatalf("graph bottom row = %q", got[2])
 	}
-	// 09:00..24:00 = 15h: 60 quarters is too wide, 30 half hours fit;
-	// 09 (start), 12 under bar 6, 18 under bar 18. Now (09:05) is bar 0,
-	// under the 09 label, so no ^ there
-	if !strings.HasPrefix(got[3], "#bvs|{c}09    12          18{/} per half uur") {
+	// the graph spans the whole day: 00:00-09:00 unknown (grey ?), then
+	// the data; 24h = 96 quarters is too wide for 80 columns, 48 half
+	// hours fit. Now (09:05) is bar 18
+	if got[3] != "#bvs|{c}00          06    ^     12          18{/} per half uur" {
 		t.Fatalf("axis = %q", got[3])
 	}
 	if !strings.Contains(got[4], "Nog 7 dag(en) meten") {
@@ -628,7 +635,7 @@ func TestWarmupNeverNegative(t *testing.T) {
 
 func TestGraphCarriesGapAndMidnightLabel(t *testing.T) {
 	// 22:00-23:00 known, 23:00 hour null (outage), 00:00-02:00 known:
-	// 4h = 16 quarter bars, the gap carried, not cut off
+	// the null hour is a grey "?" gap, and the graph goes on after it
 	prices := cat(repeat(0.3, 4), repeat(0.5, 8))
 	b := body(at(22, 0), prices...)
 	var r map[string]any
@@ -643,11 +650,9 @@ func TestGraphCarriesGapAndMidnightLabel(t *testing.T) {
 	f.msg("#bvs", "!stroom")
 	got := f.take()
 	bars := format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])
-	if n := len([]rune(bars)); n != 16 {
-		t.Fatalf("graph has %d bars, want 16: %q", n, got[1:3])
-	}
-	if !strings.HasPrefix(got[3], "#bvs|{c}22      00{/} per kwartier") {
-		t.Fatalf("axis = %q", got[3])
+	// 00:00 today to 02:00 tomorrow = 26h = 52 half hours
+	if n := len([]rune(bars)); n != 52 || !strings.HasSuffix(bars, "▁▁??████") {
+		t.Fatalf("graph = %d bars %q, want 52 ending ▁▁??████", n, bars)
 	}
 }
 
@@ -839,30 +844,44 @@ func TestGraphWholeDayWithNowMarker(t *testing.T) {
 	}
 }
 
-func TestGraphTodayAndTomorrowHourly(t *testing.T) {
-	// 48h known: half hours would be 96 bars, so hours
+func TestGraphTodayAndTomorrow(t *testing.T) {
+	// 48h known: half hours would be 96 bars, over 80 columns; 64
+	// three-quarter bars fit
 	store := storage.NewMemory()
 	storeDay(t, store, at(0, 0), at(14, 0), 0.3)
 	f := newFixture(t, store, at(14, 5), response{200, body(at(14, 0), repeat(0.5, 34*4)...), ""})
 	f.msg("#bvs", "!stroom")
 	got := f.take()
 	bars := format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])
-	if n := len([]rune(bars)); n != 48 {
-		t.Fatalf("two days = %d bars, want 48 hourly: %q", n, got[1:3])
+	if n := len([]rune(bars)); n != 64 {
+		t.Fatalf("two days = %d bars, want 64: %q", n, got[1:3])
 	}
-	if !strings.HasSuffix(got[3], "{/} per uur") || !strings.Contains(got[3], "    12^   18    00") {
+	// labels every 8 bars (6h / 45min), now 14:05 = bar 18 (13:30-14:15)
+	if !strings.HasSuffix(got[3], "{/} per 3 kwartier") || !strings.Contains(got[3], "      12^     18      00") {
 		t.Fatalf("axis = %q", got[3])
 	}
 }
 
-func TestGraphStartLabelYieldsToMidnight(t *testing.T) {
-	// 22:00 today to the end of tomorrow = 26h: 52 half hours, so hours;
-	// the 22 start label would collide with 00 at bar 2: 00 wins and the
-	// now marker takes bar 0
-	f := newFixture(t, storage.NewMemory(), at(22, 10), response{200, body(at(22, 0), repeat(0.4, 26*4)...), ""})
+func TestGraphWidthConf(t *testing.T) {
+	// a wider screen gets quarters for the whole day: 96 bars + label
+	store := storage.NewMemory()
+	storeDay(t, store, at(0, 0), at(15, 0), 0.3)
+	f := newFixture(t, store, at(15, 5), response{200, body(at(15, 0), repeat(0.6, 36)...), ""})
+	if err := f.cf.Set("stroom_graph_width", "110"); err != nil {
+		t.Fatal(err)
+	}
 	f.msg("#bvs", "!stroom")
 	got := f.take()
-	if !strings.HasPrefix(got[3], "#bvs|{c}^ 00    06") {
-		t.Fatalf("axis = %q", got[3])
+	bars := format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])
+	if n := len([]rune(bars)); n != 96 || !strings.HasSuffix(got[3], "{/} per kwartier") {
+		t.Fatalf("width 110 = %d bars, axis %q", n, got[3])
+	}
+	// every row of the default stays within 80 columns
+	f.cf.Set("stroom_graph_width", "80")
+	f.msg("#bvs", "!stroom")
+	for _, l := range f.take()[1:4] {
+		if n := utf8.RuneCountInString(format.Strip(strings.TrimPrefix(l, "#bvs|"))); n > 80 {
+			t.Fatalf("row is %d columns: %q", n, l)
+		}
 	}
 }
