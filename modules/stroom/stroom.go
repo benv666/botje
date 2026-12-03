@@ -1000,7 +1000,7 @@ func (m *Module) graph(from, to int64, base stats, sigma float64) []string {
 	var starts []int64
 	var st = steps[len(steps)-1]
 	for _, s := range steps {
-		values, starts = m.buckets(from-from%s.sec, to, s.sec)
+		values, starts = m.buckets(from, to, s.sec) // from: a local midnight
 		st = s
 		if len(values) <= maxBars {
 			break
