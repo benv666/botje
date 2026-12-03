@@ -4,6 +4,7 @@ package format
 // for behavior the goldens cannot cover (see doc.go in this package).
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -96,5 +97,33 @@ func TestSparklineColored(t *testing.T) {
 	plain := Strip(Sparkline([]float64{1, 2, 8, 3}, 1)[0])
 	if Strip(got[0]) != plain {
 		t.Fatalf("bars differ from Sparkline: %q vs %q", Strip(got[0]), plain)
+	}
+}
+
+func TestSparklineUnknown(t *testing.T) {
+	nan := math.NaN()
+	tags := []string{"{k}", "{g}", "{k}", "{R}"}
+	got := SparklineColored([]float64{nan, 1, nan, 8}, 2, func(i int) string { return tags[i] })
+	// ? sits above a thin bar; unknowns stay out of the scale: 1 and 8
+	// span the full height
+	want := []string{"{k}?{g} {k}?{R}█", "{k}▁{g}▁{k}▁{R}█"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestSparklineUnknownOneRow(t *testing.T) {
+	got := SparklineColored([]float64{math.NaN(), 1}, 1, func(int) string { return "{/}" })
+	if !strings.HasPrefix(got[0], "{/}?") || strings.Count(got[0], "?") != 1 {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestDarkGreyTag(t *testing.T) {
+	if got := ToIRC("{k}?{/}"); got != "\x0314?\x0f" {
+		t.Fatalf("ToIRC = %q", got)
+	}
+	if got := ToANSI("{k}?{/}"); got != "\x1b[90m?\x1b[0m" {
+		t.Fatalf("ToANSI = %q", got)
 	}
 }

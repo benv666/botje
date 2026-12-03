@@ -21,6 +21,9 @@ var tagANSI = map[string]string{
 	"{m}": "\x1b[35m", "{M}": "\x1b[35;1m",
 	"{c}": "\x1b[36m", "{C}": "\x1b[36;1m",
 	"{w}": "\x1b[37m", "{W}": "\x1b[37;1m",
+	// {k} dark grey: not in the Perl table (added for "unknown" marks in
+	// graphs); ANSI bright black, mIRC 14
+	"{k}": "\x1b[90m",
 	"{B}": "\x1b[1m", // bold, not blue
 	"{_}": "\x1b[4m",
 }
@@ -68,6 +71,7 @@ var mircNormal = map[int]string{
 	35: "\x0306", // purple
 	36: "\x0310", // cyan
 	37: "\x0315", // white
+	90: "\x0314", // dark grey ({k}, not Perl)
 	4:  "\x1f",   // underline
 }
 
@@ -80,6 +84,7 @@ var mircBold = map[int]string{
 	35: "\x0313",
 	36: "\x0311",
 	37: "\x0300",
+	90: "\x0314",
 	4:  "\x1f",
 }
 

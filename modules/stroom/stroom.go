@@ -46,9 +46,11 @@
 // # Display
 //
 // !stroom: a summary line (current quarter, today's and tomorrow's
-// range), a 2-row sparkline of HOURLY averages from the current hour to
-// the end of the known data (36 hours max, quarters would be 140 chars
-// wide), an hour axis, and the 30-day statistics. The graph is the main
+// range), a 2-row sparkline from today 00:00 to the end of the known
+// data (unknown stretches, e.g. before the bot's first poll since the
+// API has no history, as a dark grey "?"), at the finest resolution
+// that fits conf stroom_graph_width (see graph), an axis with a ^ under
+// now, and the 30-day statistics. The graph is the main
 // event (Bram: "the graph is the most important part"). Prices are the
 // all-in price, the market price is shown next to the current one.
 //
@@ -131,8 +133,10 @@ import (
 	"log/slog"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go-botje/internal/fetch"
 	"go-botje/internal/format"
@@ -255,6 +259,7 @@ func (m *Module) Load(ctx *module.Context) error {
 	ctx.Conf.CreateFloat("stroom_alert_sigma", 3)
 	ctx.Conf.CreateInt("stroom_warn_minutes", 60)
 	ctx.Conf.CreateFloat("stroom_digest_sigma", 2)
+	ctx.Conf.CreateInt("stroom_graph_width", 80)
 
 	m.prices = make(map[int64]quarter)
 	rows, err := ctx.Store.GetAll(m.Name())
@@ -827,17 +832,26 @@ func (m *Module) endText(b *block, next quarter) string {
 
 // --- !stroom ---
 
-const usage = "Gebruik: !stroom = stroomprijs nu en de komende uren als grafiek, all-in per kWh (beurs + energiebelasting + btw + gemiddelde opslag). Bron: dynamisch-tarief.nl (ENTSO-E)."
+const usage = "Gebruik: !stroom [breedte] = stroomprijs nu en vandaag/morgen als grafiek, all-in per kWh (beurs + energiebelasting + btw + gemiddelde opslag). Breder scherm? !stroom 120 geeft een fijnere grafiek. Bron: dynamisch-tarief.nl (ENTSO-E)."
 
 func (m *Module) cbStroom(d *cmd.Data) bool {
 	channel := d.Event.Channel
-	switch strings.ToLower(strings.TrimSpace(d.Data)) {
+	arg := strings.ToLower(strings.TrimSpace(d.Data))
+	switch arg {
 	case "?", "help", "hulp":
 		m.ctx.Privmsg(channel, usage)
 		return true
 	}
+	// "!stroom 120": graph width for this reply only (Bram: "add an
+	// option to make it wider"). No clamp needed: graph() falls back to
+	// hours when nothing fits and keeps every row under the IRC line
+	// limit whatever is asked. Anything else is ignored.
+	width := m.ctx.Conf.Int("stroom_graph_width")
+	if n, err := strconv.Atoi(arg); err == nil {
+		width = n
+	}
 	if _, ok := m.current(); ok {
-		m.reply(channel)
+		m.reply(channel, width)
 		return true
 	}
 	m.poll(func(ok bool) {
@@ -845,13 +859,13 @@ func (m *Module) cbStroom(d *cmd.Data) bool {
 			m.ctx.Privmsg(channel, "Geen stroomprijzen beschikbaar, dynamisch-tarief.nl geeft niks terug. Later nog eens.")
 			return
 		}
-		m.reply(channel)
+		m.reply(channel, width)
 	})
 	return true
 }
 
-func (m *Module) reply(channel string) {
-	for _, line := range m.render() {
+func (m *Module) reply(channel string, width int) {
+	for _, line := range m.render(width) {
 		m.ctx.Privmsg(channel, line)
 	}
 }
@@ -900,7 +914,7 @@ func rangeOf(qs []quarter) (lo, hi quarter) {
 }
 
 // render builds the !stroom reply. Caller guarantees a current quarter.
-func (m *Module) render() []string {
+func (m *Module) render(width int) []string {
 	cur, _ := m.current()
 	base := m.baseline()
 	sigma := m.ctx.Conf.Float("stroom_alert_sigma")
@@ -925,7 +939,7 @@ func (m *Module) render() []string {
 		line += " | morgen nog niet bekend (rond 13:00)"
 	}
 	out := []string{line}
-	out = append(out, m.graph(now.Truncate(time.Hour).Unix(), math.MaxInt64, base, sigma)...)
+	out = append(out, m.graph(today.Unix(), math.MaxInt64, base, sigma, width)...)
 
 	if base.ready() {
 		out = append(out, fmt.Sprintf("30 dagen: gem %s ±%s, laagst %s (%s %s), hoogst %s (%s %s)",
@@ -941,76 +955,166 @@ func (m *Module) render() []string {
 	return out
 }
 
-// hourly averages the stored prices per hour from from (an hour
-// start) up to to or the last known quarter, whichever is first.
-func (m *Module) hourly(from, to int64) (values []float64, hours []int64) {
+// buckets averages the stored prices per step seconds from from (a
+// local midnight) up to to or the last known quarter, whichever is
+// first. A bucket without data is NaN: unknown, drawn as a grey "?"
+// (Bram: before the bot's first poll, and source outages mid-list, are
+// unknown, not cheap and not "same as before"). All-unknown = nil.
+func (m *Module) buckets(from, to, step int64) (values []float64, starts []int64) {
 	last := int64(math.MinInt64)
 	for t := range m.prices {
 		last = max(last, t)
 	}
-	for h := from; h < to && h <= last; h += 3600 {
-		qs := m.between(h, h+3600)
-		if len(qs) == 0 {
-			// a null hour mid-list (source outage): carry the previous
-			// value instead of cutting the graph off there
-			if len(values) == 0 {
-				continue
+	known := false
+	for b := from; b < to && b <= last; b += step {
+		qs := m.between(b, b+step)
+		v := math.NaN()
+		if len(qs) > 0 {
+			sum := 0.0
+			for _, q := range qs {
+				sum += q.Price
 			}
-			values = append(values, values[len(values)-1])
-			hours = append(hours, h)
-			continue
+			v, known = sum/float64(len(qs)), true
 		}
-		sum := 0.0
-		for _, q := range qs {
-			sum += q.Price
+		values = append(values, v)
+		starts = append(starts, b)
+	}
+	if !known {
+		return nil, nil
+	}
+	return values, starts
+}
+
+// hourly is buckets per hour without the unknown hours: what the
+// digest judges.
+func (m *Module) hourly(from, to int64) (values []float64, hours []int64) {
+	vs, hs := m.buckets(from, to, 3600)
+	for i, v := range vs {
+		if !math.IsNaN(v) {
+			values = append(values, v)
+			hours = append(hours, hs[i])
 		}
-		values = append(values, sum/float64(len(qs)))
-		hours = append(hours, h)
 	}
 	return values, hours
 }
 
-// graph renders hourly averages over [from, to): graphRows rows of
-// sparkline colored by price level, the range on the right, then an
-// hour axis.
-func (m *Module) graph(from, to int64, base stats, sigma float64) []string {
-	values, hours := m.hourly(from, to)
-	if len(values) == 0 {
-		return nil
+// steps are the graph resolutions, finest first (whole quarters, so
+// every bucket boundary is a price boundary and 6-hourly labels still
+// land on a bucket start), with the axis wording.
+var steps = []struct {
+	sec  int64
+	name string
+}{
+	{quarterSec, "per kwartier"},
+	{2 * quarterSec, "per half uur"},
+	{3 * quarterSec, "per 3 kwartier"},
+	{4 * quarterSec, "per uur"},
+}
+
+// maxRowBytes bounds one graph row on the wire: the core splits a
+// line at 448 bytes INCLUDING "PRIVMSG #channel :", and a split graph
+// row is garbage. Each bar is 3 bytes of UTF-8 plus color codes, so a
+// wide graph hits this long before the column width does.
+const maxRowBytes = 400
+
+// graph renders [from, to) as graphRows rows of sparkline colored by
+// price level with the range on the right, then an axis with a label
+// every 6 hours and a ^ under the bar holding now. The resolution is
+// the finest step whose rows (bars + price label) fit width columns
+// AND maxRowBytes on the wire; when none fits, hours. width is conf
+// stroom_graph_width (default 80: Bram, "fits on my screen, but maybe
+// don't if it exceeds 80 chars"; a wrapped graph row is unreadable) or
+// the "!stroom <breedte>" argument. At 80: quarters up to 18h, half
+// hours for a full day, 45 minutes for today+tomorrow; ~105 gets
+// quarters for a full day.
+func (m *Module) graph(from, to int64, base stats, sigma float64, width int) []string {
+	var values []float64
+	var starts []int64
+	var rows []string
+	st := steps[len(steps)-1]
+	for _, s := range steps {
+		values, starts = m.buckets(from, to, s.sec)
+		if values == nil {
+			return nil
+		}
+		st = s
+		rows = m.sparkRows(values, base, sigma)
+		if utf8.RuneCountInString(format.Strip(rows[0])) <= width && rowsFitWire(rows) {
+			break
+		}
 	}
-	lo, hi := values[0], values[0]
+
+	// labels on whole hours divisible by 6; the graph starts at a
+	// midnight, so the first bar is always labeled "00"
+	axis := []rune(strings.Repeat(" ", len(values)+2))
+	for i, b := range starts {
+		t := time.Unix(b, 0).In(m.loc())
+		if t.Minute() == 0 && t.Hour()%6 == 0 {
+			copy(axis[i:], []rune(fmt.Sprintf("%02d", t.Hour())))
+		}
+	}
+	// now marker, only where it does not overwrite a label
+	now := m.now().Unix()
+	for i, b := range starts {
+		if now >= b && now < b+st.sec {
+			if axis[i] == ' ' {
+				axis[i] = '^'
+			}
+			break
+		}
+	}
+	line := strings.TrimRight(string(axis), " ")
+	out := "{c}" + line + "{/}"
+	if utf8.RuneCountInString(line)+1+utf8.RuneCountInString(st.name) <= width {
+		out += " " + st.name
+	}
+	return append(rows, out)
+}
+
+// sparkRows renders the colored graph rows with the range labels.
+func (m *Module) sparkRows(values []float64, base stats, sigma float64) []string {
+	lo, hi := math.Inf(1), math.Inf(-1)
 	for _, v := range values {
-		lo, hi = math.Min(lo, v), math.Max(hi, v)
+		if !math.IsNaN(v) {
+			lo, hi = math.Min(lo, v), math.Max(hi, v)
+		}
 	}
 	mean, sd := base.Mean, base.SD
 	if !base.ready() {
 		mean, sd = meanSD(values)
 	}
 	rows := format.SparklineColored(values, graphRows, func(i int) string {
+		if math.IsNaN(values[i]) {
+			return "{k}"
+		}
 		return levelColor(values[i], mean, sd, sigma)
 	})
-	rows[0] += "{/} " + euro(hi)
-	rows[len(rows)-1] += "{/} " + euro(lo)
-
-	// axis: every 6th hour, plus the start unless a 6th-hour label sits
-	// too close to it (at 22:xx the start label used to eat the "00")
-	axis := []rune(strings.Repeat(" ", len(values)+2))
-	var at []int
-	for i, h := range hours {
-		if time.Unix(h, 0).In(m.loc()).Hour()%6 == 0 {
-			at = append(at, i)
-		}
-	}
-	if len(at) == 0 || at[0] >= 3 {
-		at = append([]int{0}, at...)
-	}
-	for _, i := range at {
-		copy(axis[i:], []rune(fmt.Sprintf("%02d", time.Unix(hours[i], 0).In(m.loc()).Hour())))
-	}
-	return append(rows, "{c}"+strings.TrimRight(string(axis), " ")+"{/} uur (uurgemiddelde)")
+	// both labels padded to one width, so either row measures the line
+	label := max(utf8.RuneCountInString(euro(hi)), utf8.RuneCountInString(euro(lo)))
+	rows[0] += fmt.Sprintf("{/} %*s", label, euro(hi))
+	rows[len(rows)-1] += fmt.Sprintf("{/} %*s", label, euro(lo))
+	return rows
 }
 
-func meanSD(vs []float64) (mean, sd float64) {
+// rowsFitWire reports whether every row stays under maxRowBytes both
+// tagged (what the core's line splitter measures) and as mIRC codes.
+func rowsFitWire(rows []string) bool {
+	for _, r := range rows {
+		if len(r) > maxRowBytes || len(format.ToIRC(r)) > maxRowBytes {
+			return false
+		}
+	}
+	return true
+}
+
+// meanSD of the known (non-NaN) values.
+func meanSD(all []float64) (mean, sd float64) {
+	var vs []float64
+	for _, v := range all {
+		if !math.IsNaN(v) {
+			vs = append(vs, v)
+		}
+	}
 	if len(vs) < 2 {
 		return 0, 0
 	}
@@ -1079,7 +1183,8 @@ func (m *Module) checkDigest() {
 	lines := []string{fmt.Sprintf("📊 Morgen (%s %s) %s: gem %s (30d %s), laagst %s om %s, hoogst %s om %s",
 		weekdaysNL[start.Weekday()], m.date(start.Unix()), title, euro(dayMean), euro(base.Mean),
 		euro(values[loI]), m.clock(hours[loI]), euro(values[hiI]), m.clock(hours[hiI]))}
-	lines = append(lines, m.graph(start.Unix(), end.Unix(), base, m.ctx.Conf.Float("stroom_alert_sigma"))...)
+	lines = append(lines, m.graph(start.Unix(), end.Unix(), base, m.ctx.Conf.Float("stroom_alert_sigma"),
+		m.ctx.Conf.Int("stroom_graph_width"))...)
 	for _, ch := range chans {
 		for _, l := range lines {
 			m.ctx.Privmsg(ch, l)

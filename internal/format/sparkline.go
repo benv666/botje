@@ -32,6 +32,10 @@ func Sparkline(values []float64, rows int) []string {
 // value (e.g. by price level instead of direction). colorAt(i) returns
 // a {x} tag for values[i]; a tag is emitted only where it changes. The
 // bar math is the same as Sparkline, the caller closes the color.
+// A NaN value means unknown: the thinnest bar on the bottom row with a
+// "?" right above it (so it reads as part of the graph, not as text),
+// blank higher up; one-row graphs get just the "?". Unknowns are left
+// out of the scale.
 func SparklineColored(values []float64, rows int, colorAt func(i int) string) []string {
 	return sparkRender(values, rows, colorAt)
 }
@@ -45,10 +49,15 @@ func sparkRender(values []float64, rows int, colorAt func(i int) string) []strin
 	if len(values) == 0 {
 		return []string{"[]"}
 	}
-	minV, maxV := values[0], values[0]
+	minV, maxV := math.Inf(1), math.Inf(-1)
 	for _, v := range values {
-		minV = math.Min(minV, v)
-		maxV = math.Max(maxV, v)
+		if !math.IsNaN(v) {
+			minV = math.Min(minV, v)
+			maxV = math.Max(maxV, v)
+		}
+	}
+	if math.IsInf(minV, 1) { // nothing known: a flat line of "?"
+		minV, maxV = 0, 0
 	}
 	if maxV == minV {
 		// arbitrary stuff: yes, this inverts min and max
@@ -68,6 +77,19 @@ func sparkRender(values []float64, rows int, colorAt func(i int) string) []strin
 			color = tag
 		}
 		last = tag
+		if math.IsNaN(v) {
+			for r := range rows {
+				mark := " "
+				switch {
+				case rows == 1 || r == 1:
+					mark = "?"
+				case r == 0:
+					mark = bars[1]
+				}
+				res[rows-r-1] += color + mark
+			}
+			continue
+		}
 		for r := range rows {
 			rowMin := minV + float64(r)*rowHeight
 			i := int(math.Trunc((v-rowMin)/div + 0.5)) // perl int(): toward zero
