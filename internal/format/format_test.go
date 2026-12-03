@@ -104,10 +104,18 @@ func TestSparklineUnknown(t *testing.T) {
 	nan := math.NaN()
 	tags := []string{"{k}", "{g}", "{k}", "{R}"}
 	got := SparklineColored([]float64{nan, 1, nan, 8}, 2, func(i int) string { return tags[i] })
-	// unknowns stay out of the scale: 1 and 8 span the full height
-	want := []string{"{k} {g} {k} {R}█", "{k}?{g}▁{k}?{R}█"}
+	// ? sits above a thin bar; unknowns stay out of the scale: 1 and 8
+	// span the full height
+	want := []string{"{k}?{g} {k}?{R}█", "{k}▁{g}▁{k}▁{R}█"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestSparklineUnknownOneRow(t *testing.T) {
+	got := SparklineColored([]float64{math.NaN(), 1}, 1, func(int) string { return "{/}" })
+	if !strings.HasPrefix(got[0], "{/}?") || strings.Count(got[0], "?") != 1 {
+		t.Fatalf("got %q", got)
 	}
 }
 

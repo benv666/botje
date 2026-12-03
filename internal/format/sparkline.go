@@ -32,8 +32,10 @@ func Sparkline(values []float64, rows int) []string {
 // value (e.g. by price level instead of direction). colorAt(i) returns
 // a {x} tag for values[i]; a tag is emitted only where it changes. The
 // bar math is the same as Sparkline, the caller closes the color.
-// A NaN value means unknown: it renders as "?" on the bottom row and
-// blank above, and is left out of the scale.
+// A NaN value means unknown: the thinnest bar on the bottom row with a
+// "?" right above it (so it reads as part of the graph, not as text),
+// blank higher up; one-row graphs get just the "?". Unknowns are left
+// out of the scale.
 func SparklineColored(values []float64, rows int, colorAt func(i int) string) []string {
 	return sparkRender(values, rows, colorAt)
 }
@@ -78,8 +80,11 @@ func sparkRender(values []float64, rows int, colorAt func(i int) string) []strin
 		if math.IsNaN(v) {
 			for r := range rows {
 				mark := " "
-				if r == 0 {
+				switch {
+				case rows == 1 || r == 1:
 					mark = "?"
+				case r == 0:
+					mark = bars[1]
 				}
 				res[rows-r-1] += color + mark
 			}

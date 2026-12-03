@@ -235,11 +235,13 @@ func TestStroomReply(t *testing.T) {
 			t.Fatalf("summary missing %q: %q", want, got[0])
 		}
 	}
-	if !strings.HasPrefix(format.Strip(got[2]), "#bvs|"+strings.Repeat("?", 18)) {
-		t.Fatalf("unknown morning not marked: %q", got[2])
+	// the unknown morning: "?" on the top row above a thin grey line
+	if !strings.HasPrefix(format.Strip(got[1]), "#bvs|"+strings.Repeat("?", 18)) ||
+		!strings.HasPrefix(format.Strip(got[2]), "#bvs|"+strings.Repeat("▁", 18)) {
+		t.Fatalf("unknown morning not marked: %q", got[1:3])
 	}
-	if !strings.HasPrefix(got[2], "#bvs|{k}?") {
-		t.Fatalf("unknown not dark grey: %q", got[2])
+	if !strings.HasPrefix(got[1], "#bvs|{k}?") || !strings.HasPrefix(got[2], "#bvs|{k}▁") {
+		t.Fatalf("unknown not dark grey: %q", got[1:3])
 	}
 	if !strings.Contains(got[1], "▇") && !strings.Contains(got[1], "█") || !strings.HasSuffix(got[1], "€1,26") {
 		t.Fatalf("graph top row = %q", got[1])
@@ -652,8 +654,9 @@ func TestGraphCarriesGapAndMidnightLabel(t *testing.T) {
 	got := f.take()
 	bars := format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])
 	// 00:00 today to 02:00 tomorrow = 26h = 52 half hours
-	if n := len([]rune(bars)); n != 52 || !strings.HasSuffix(bars, "▁▁??████") {
-		t.Fatalf("graph = %d bars %q, want 52 ending ▁▁??████", n, bars)
+	top := format.Strip(strings.SplitN(strings.TrimPrefix(got[1], "#bvs|"), " €", 2)[0])
+	if n := len([]rune(bars)); n != 52 || !strings.HasSuffix(bars, "▁▁▁▁████") || !strings.HasSuffix(top, "  ??████") {
+		t.Fatalf("graph = %d bars\n%q\n%q", n, top, bars)
 	}
 }
 
