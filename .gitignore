@@ -4,3 +4,6 @@ cover.out
 *.dat
 botje.tar.bz2
 .env
+
+# api keys dropped next to code (ned.nl.key etc), never commit
+*.key

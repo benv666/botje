@@ -40,6 +40,7 @@ import (
 	"go-botje/modules/rss"
 	"go-botje/modules/rvf"
 	"go-botje/modules/stats"
+	"go-botje/modules/stroom"
 	"go-botje/modules/ticker"
 	"go-botje/modules/tinyurl"
 	"go-botje/modules/urband"
@@ -367,6 +368,7 @@ func modules() []module.Module {
 		remind.New(),
 		rss.New(),
 		stats.New(),
+		stroom.New(),
 		ticker.New(),
 		tinyurl.New(),
 		urband.New(),

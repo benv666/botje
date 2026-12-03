@@ -1,0 +1,469 @@
+package stroom
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"go-botje/internal/bus"
+	"go-botje/internal/conf"
+	"go-botje/internal/fetch"
+	"go-botje/internal/irc/cmd"
+	"go-botje/internal/module"
+	"go-botje/internal/sched"
+	"go-botje/internal/storage"
+)
+
+var ams = func() *time.Location {
+	l, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		panic(err)
+	}
+	return l
+}()
+
+// the live probe of 2026-12-03 09:00, trimmed: two quarters, one null
+// price (source outage) and one PT60M fallback hour
+const probeBody = `{"currency":"EUR","unit":"kWh","timezone":"Europe/Amsterdam","resolution":"PT15M","resolution_minutes":15,"requested_hours":36,"available_from":"2026-12-03T09:00:00+01:00","available_until":"2026-12-04T00:00:00+01:00","source":"entsoe","prices":[
+{"from":"2026-12-03T09:00:00+01:00","till":"2026-12-03T09:15:00+01:00","price":1.08569,"price_excl_markup":1.06451,"market_price":0.78711,"supplier_markup":0.02118},
+{"from":"2026-12-03T09:15:00+01:00","till":"2026-12-03T09:30:00+01:00","price":null,"price_excl_markup":null,"market_price":null,"supplier_markup":0.02118},
+{"from":"2026-12-03T10:00:00+01:00","till":"2026-12-03T11:00:00+01:00","price":0.898,"price_excl_markup":0.88,"market_price":0.632,"supplier_markup":0.02118}]}`
+
+func TestParseResponse(t *testing.T) {
+	qs, err := parseResponse([]byte(probeBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1 quarter + null skipped + hour expanded to 4
+	if len(qs) != 5 {
+		t.Fatalf("got %d quarters: %+v", len(qs), qs)
+	}
+	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, ams).Unix()
+	if qs[0].From != t0 || qs[0].Price != 1.08569 || qs[0].Market != 0.78711 {
+		t.Fatalf("first quarter = %+v", qs[0])
+	}
+	for i, q := range qs[1:] {
+		want := time.Date(2026, 12, 3, 10, 15*i, 0, 0, ams).Unix()
+		if q.From != want || q.Price != 0.898 {
+			t.Fatalf("expanded quarter %d = %+v, want from %d", i, q, want)
+		}
+	}
+	if _, err := parseResponse([]byte("<!DOCTYPE html><html>Redirecting")); err == nil {
+		t.Fatal("html body parsed as prices")
+	}
+}
+
+// body renders an API response with quarters starting at start.
+func body(start time.Time, prices ...float64) string {
+	type entry struct {
+		From   string  `json:"from"`
+		Till   string  `json:"till"`
+		Price  float64 `json:"price"`
+		Market float64 `json:"market_price"`
+	}
+	var es []entry
+	for i, p := range prices {
+		f := start.Add(time.Duration(i) * 15 * time.Minute)
+		es = append(es, entry{f.Format(time.RFC3339), f.Add(15 * time.Minute).Format(time.RFC3339), p, p - 0.3})
+	}
+	b, _ := json.Marshal(map[string]any{"resolution": "PT15M", "prices": es})
+	return string(b)
+}
+
+// repeat returns n copies of v.
+func repeat(v float64, n int) []float64 {
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = v
+	}
+	return out
+}
+
+func cat(parts ...[]float64) []float64 {
+	var out []float64
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+type response struct {
+	status int
+	body   string
+	etag   string
+}
+
+type fixture struct {
+	m     *Module
+	cmds  *cmd.Registry
+	cf    *conf.Conf
+	sch   *sched.Sched
+	saver *storage.Saver
+	store storage.Store
+	clk   time.Time
+	sent  []string
+	resp  response
+	reqs  []fetch.Options
+}
+
+func at(h, min int) time.Time { return time.Date(2026, 12, 3, h, min, 0, 0, ams) }
+
+func newFixture(t *testing.T, store storage.Store, clk time.Time, resp response) *fixture {
+	t.Helper()
+	f := &fixture{clk: clk, resp: resp, store: store}
+	f.cmds = cmd.New()
+	f.cf = conf.New()
+	f.sch = sched.New(func() time.Time { return f.clk })
+	f.m = New()
+	f.m.Now = func() time.Time { return f.clk }
+	f.m.Loc = ams
+	f.m.fetch = func(url string, opts fetch.Options, cb func(fetch.Result)) bool {
+		// copy: the module reuses nothing, but be safe
+		h := map[string]string{}
+		for k, v := range opts.Headers {
+			h[k] = v
+		}
+		opts.Headers = h
+		f.reqs = append(f.reqs, opts)
+		r := f.resp
+		hdr := http.Header{}
+		if r.etag != "" {
+			hdr.Set("ETag", r.etag)
+		}
+		if r.status == 0 {
+			cb(fetch.Result{URL: url, Err: fmt.Errorf("network down")})
+			return true
+		}
+		cb(fetch.Result{URL: url, Status: r.status, Headers: hdr, Body: []byte(r.body)})
+		return true
+	}
+	f.saver = storage.NewSaver(store, func(fn func()) { fn() }, func(err error) { t.Errorf("saver: %v", err) })
+	b := bus.New()
+	b.RegisterEvent("IRC_PRIVMSG")
+	err := f.m.Load(&module.Context{
+		Bus: b, Cmd: f.cmds, Conf: f.cf, Store: store, Sched: f.sch, Saver: f.saver,
+		Privmsg: func(ch, msg string) { f.sent = append(f.sent, ch+"|"+msg) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *fixture) msg(channel, text string) {
+	ev := &bus.Event{Name: "IRC_PRIVMSG", Server: "junerules", Channel: channel, Msg: text}
+	ev.Sender.Nick = "Bram"
+	f.cmds.Handle(ev)
+}
+
+func (f *fixture) take() []string {
+	s := f.sent
+	f.sent = nil
+	return s
+}
+
+// advance moves the clock in one-minute steps, firing timers like the
+// dispatcher would.
+func (f *fixture) advance(d time.Duration) {
+	end := f.clk.Add(d)
+	for f.clk.Before(end) {
+		f.clk = f.clk.Add(time.Minute)
+		f.sch.RunDue()
+	}
+}
+
+func alerts(sent []string) []string {
+	var out []string
+	for _, s := range sent {
+		if strings.HasPrefix(s, "#stroom|") {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// seedHistory writes days of past quarters alternating 0.20/0.30
+// (mean 0.25, sd ~0.05) ending at end, as stored day rows.
+func seedHistory(t *testing.T, store storage.Store, end time.Time, days int) {
+	t.Helper()
+	rows := map[string][]quarter{}
+	for ts := end.AddDate(0, 0, -days).Unix(); ts < end.Unix(); ts += quarterSec {
+		p := 0.20
+		if (ts/quarterSec)%2 == 0 {
+			p = 0.30
+		}
+		day := time.Unix(ts, 0).In(ams).Format("2006-01-02")
+		rows[day] = append(rows[day], quarter{From: ts, Price: p, Market: p - 0.1})
+	}
+	for day, qs := range rows {
+		if err := store.Put("stroom", "day "+day, qs); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestStroomReply(t *testing.T) {
+	// 09:00 today through 23:45: 1.09 now, dropping to 0.51 tonight
+	prices := cat(repeat(1.09, 4), repeat(0.90, 32), repeat(1.26, 8), repeat(0.51, 16))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), `"e1"`})
+	f.take()
+	f.msg("#bvs", "!stroom")
+	got := f.take()
+	if len(got) != 5 {
+		t.Fatalf("want summary + 2 graph rows + axis + stats, got %q", got)
+	}
+	for _, want := range []string{"nu (09:00-09:15)", "€1,09{/}/kWh", "beurs €0,79",
+		"vandaag €0,51 (20:00) tot €1,26 (18:00)", "morgen nog niet bekend"} {
+		if !strings.Contains(got[0], want) {
+			t.Fatalf("summary missing %q: %q", want, got[0])
+		}
+	}
+	if !strings.Contains(got[1], "▇") && !strings.Contains(got[1], "█") || !strings.HasSuffix(got[1], "€1,26") {
+		t.Fatalf("graph top row = %q", got[1])
+	}
+	if !strings.HasSuffix(got[2], "€0,51") {
+		t.Fatalf("graph bottom row = %q", got[2])
+	}
+	// hours 09..23 = 15 bars; labels at 09 (start), then every 6th
+	// hour: 12 under bar 3, 18 under bar 9
+	if !strings.HasPrefix(got[3], "#bvs|{c}09 12    18{/}") {
+		t.Fatalf("axis = %q", got[3])
+	}
+	if !strings.Contains(got[4], "Nog 7 dag(en) meten") {
+		t.Fatalf("warmup line = %q", got[4])
+	}
+	if len(f.reqs) != 1 {
+		t.Fatalf("warm cache must not refetch, %d requests", len(f.reqs))
+	}
+}
+
+func TestStroomColdCacheAndFailure(t *testing.T) {
+	// the documented 422 is really a 302 to an html page
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{302, "<html>Redirecting</html>", ""})
+	if r := f.reqs[0]; !r.NoRedirect || r.Headers["Accept"] != "application/json" {
+		t.Fatalf("request opts = %+v", r)
+	}
+	f.msg("#bvs", "!stroom")
+	got := f.take()
+	if len(got) != 1 || !strings.Contains(got[0], "Geen stroomprijzen") {
+		t.Fatalf("got %q", got)
+	}
+	// the API comes back: the next !stroom fetches and answers
+	f.resp = response{200, body(at(9, 0), 0.3, 0.3), ""}
+	f.msg("#bvs", "!stroom")
+	if got := f.take(); len(got) < 2 || !strings.Contains(got[0], "€0,30") {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestETagAndOutageKeepData(t *testing.T) {
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), repeat(0.4, 8)...), `"e1"`})
+	f.resp = response{304, "", ""}
+	f.advance(15 * time.Minute) // next quarter poll
+	if len(f.reqs) != 2 || f.reqs[1].Headers["If-None-Match"] != `"e1"` {
+		t.Fatalf("requests = %+v", f.reqs)
+	}
+	f.resp = response{500, "boom", ""}
+	f.advance(15 * time.Minute)
+	f.resp = response{}
+	f.advance(15 * time.Minute)
+	f.msg("#bvs", "!stroom")
+	if got := f.take(); len(got) < 2 || !strings.Contains(got[0], "€0,40") {
+		t.Fatalf("lost data on 304/500/network error: %q", got)
+	}
+}
+
+func TestNegativeLifecycle(t *testing.T) {
+	// negative 13:00-14:00, no history needed for this kind
+	prices := cat(repeat(0.2, 16), repeat(-0.03, 2), repeat(-0.05, 2), repeat(0.2, 8))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	got := alerts(f.take())
+	if len(got) != 1 || !strings.Contains(got[0], "Negatieve stroomprijs{/} vandaag 13:00-14:00") ||
+		!strings.Contains(got[0], "-€0,05{/}/kWh om 13:30") {
+		t.Fatalf("announce = %q", got)
+	}
+	f.advance(2*time.Hour + 50*time.Minute) // 11:55, polls keep returning it
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("re-announced or early warning: %q", got)
+	}
+	f.advance(5 * time.Minute) // 12:00
+	if got := alerts(f.take()); len(got) != 1 || !strings.Contains(got[0], "Over 60 minuten") {
+		t.Fatalf("warning = %q", got)
+	}
+	f.advance(2*time.Hour + 10*time.Minute) // 14:10
+	if got := alerts(f.take()); len(got) != 1 || !strings.Contains(got[0], "kost weer geld: nu €0,20") {
+		t.Fatalf("end = %q", got)
+	}
+	f.advance(3 * time.Hour)
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("extra alerts: %q", got)
+	}
+}
+
+func TestHighNeedsWarmup(t *testing.T) {
+	prices := cat(repeat(0.25, 32), repeat(1.20, 8), repeat(0.25, 8)) // 17:00-19:00
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("alert without history: %q", got)
+	}
+
+	store := storage.NewMemory()
+	seedHistory(t, store, at(9, 0), 8)
+	f = newFixture(t, store, at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	got := alerts(f.take())
+	if len(got) != 1 || !strings.Contains(got[0], "Dure stroom{/} vandaag 17:00-19:00") ||
+		!strings.Contains(got[0], "€1,20{/}/kWh om 17:00") || !strings.Contains(got[0], "30d gem €0,25") ||
+		!strings.Contains(got[0], "duurder dan alles") {
+		t.Fatalf("announce = %q", got)
+	}
+	f.msg("#bvs", "!stroom")
+	reply := f.take()
+	if !strings.HasPrefix(reply[len(reply)-1], "#bvs|30 dagen: gem €0,25") {
+		t.Fatalf("stats line = %q", reply[len(reply)-1])
+	}
+}
+
+func TestFindBlocksHysteresisAndMerge(t *testing.T) {
+	mk := func(ps ...float64) []quarter {
+		var qs []quarter
+		for i, p := range ps {
+			qs = append(qs, quarter{From: int64(i) * quarterSec, Price: p})
+		}
+		return qs
+	}
+	seed := func(q quarter) bool { return q.Price >= 3 }
+	keep := func(q quarter) bool { return q.Price >= 2 }
+	// 2.5 shoulders join the block (hysteresis), 1 ends it; a single
+	// quarter dip (gap 15min) merges, a long gap does not
+	qs := mk(1, 2.5, 3, 4, 2.5, 1, 3, 1, 1, 1, 3)
+	bs := findBlocks(qs, seed, keep, kindHigh, true)
+	if len(bs) != 2 {
+		t.Fatalf("blocks = %+v", bs)
+	}
+	if bs[0].Start != 1*quarterSec || bs[0].End != 7*quarterSec || bs[0].Peak != 4 || bs[0].PeakAt != 3*quarterSec {
+		t.Fatalf("first = %+v", bs[0])
+	}
+	if bs[1].Start != 10*quarterSec {
+		t.Fatalf("second = %+v", bs[1])
+	}
+	// shoulders alone never start a block
+	if bs := findBlocks(mk(2.5, 2.5, 1), seed, keep, kindHigh, true); len(bs) != 0 {
+		t.Fatalf("shoulder-only block: %+v", bs)
+	}
+	// a hole in the data breaks contiguity
+	qs = []quarter{{From: 0, Price: 3}, {From: 5 * quarterSec, Price: 3}}
+	if bs := findBlocks(qs, seed, keep, kindHigh, true); len(bs) != 2 {
+		t.Fatalf("hole bridged: %+v", bs)
+	}
+}
+
+func TestCloseBlockSkipsWarning(t *testing.T) {
+	// negative from 09:30: announce at 09:05 is already the warning
+	prices := cat(repeat(0.2, 2), repeat(-0.1, 4), repeat(0.2, 8))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	if got := alerts(f.take()); len(got) != 1 {
+		t.Fatalf("announce = %q", got)
+	}
+	f.advance(40 * time.Minute)
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("double warning: %q", got)
+	}
+}
+
+func TestOngoingBlockSaysNu(t *testing.T) {
+	prices := cat(repeat(-0.1, 4), repeat(0.2, 4))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	if got := alerts(f.take()); len(got) != 1 || !strings.Contains(got[0], "nu tot 10:00") {
+		t.Fatalf("announce = %q", got)
+	}
+}
+
+func TestDataStopsEndsSilently(t *testing.T) {
+	// negative until the end of the known data: nothing says prices went
+	// up, so no end message, just closed after an hour
+	prices := cat(repeat(0.2, 4), repeat(-0.1, 4))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	f.take()
+	f.advance(4 * time.Hour)
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("claimed an end without data: %q", got)
+	}
+	if !f.m.blocks[0].Ended {
+		t.Fatal("stale block never closed")
+	}
+}
+
+func TestExtendAcrossMidnightNoReannounce(t *testing.T) {
+	// negative 23:00-24:00 known; tomorrow's data extends it to 01:00
+	start := at(22, 0)
+	f := newFixture(t, storage.NewMemory(), at(13, 0), response{200, body(start, cat(repeat(0.2, 4), repeat(-0.1, 4))...), ""})
+	if got := alerts(f.take()); len(got) != 1 {
+		t.Fatalf("announce = %q", got)
+	}
+	f.resp = response{200, body(start, cat(repeat(0.2, 4), repeat(-0.1, 8), repeat(0.2, 4))...), ""}
+	f.advance(16 * time.Minute) // the poll lands at 13:15:30
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("re-announced: %q", got)
+	}
+	if end := f.m.blocks[0].End; end != at(22, 0).Add(3*time.Hour).Unix() {
+		t.Fatalf("end not extended: %s", time.Unix(end, 0).In(ams))
+	}
+}
+
+func TestRestartKeepsState(t *testing.T) {
+	store := storage.NewMemory()
+	prices := cat(repeat(0.2, 16), repeat(-0.1, 4), repeat(0.2, 8))
+	f := newFixture(t, store, at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	if got := alerts(f.take()); len(got) != 1 {
+		t.Fatalf("announce = %q", got)
+	}
+	if err := f.saver.FlushSync(); err != nil {
+		t.Fatal(err)
+	}
+	// restart with the API down: prices come from storage, no re-announce
+	g := newFixture(t, store, at(9, 10), response{})
+	if got := alerts(g.take()); len(got) != 0 {
+		t.Fatalf("re-announced after restart: %q", got)
+	}
+	g.msg("#bvs", "!stroom")
+	if got := g.take(); len(got) < 2 || !strings.Contains(got[0], "€0,20") {
+		t.Fatalf("no stored prices after restart: %q", got)
+	}
+	g.advance(3 * time.Hour) // warning still pending, fires at 12:00
+	if got := alerts(g.take()); len(got) != 1 || !strings.Contains(got[0], "Over 60 minuten") {
+		t.Fatalf("warning after restart = %q", got)
+	}
+}
+
+func TestPruneOldDays(t *testing.T) {
+	store := storage.NewMemory()
+	old := quarter{From: at(0, 0).AddDate(0, 0, -100).Unix(), Price: 1}
+	if err := store.Put("stroom", "day 2026-08-25", []quarter{old}); err != nil {
+		t.Fatal(err)
+	}
+	seedHistory(t, store, at(9, 0), 2)
+	f := newFixture(t, store, at(9, 5), response{})
+	if _, ok := f.m.prices[old.From]; ok {
+		t.Fatal("old quarter kept in RAM")
+	}
+	names, _ := store.Names("stroom")
+	for _, n := range names {
+		if n == "day 2026-08-25" {
+			t.Fatal("old day row not deleted")
+		}
+	}
+	if len(names) < 2 {
+		t.Fatalf("recent rows deleted too: %v", names)
+	}
+}
+
+func TestEuro(t *testing.T) {
+	for v, want := range map[float64]string{1.08569: "€1,09", -0.034: "-€0,03", 0: "€0,00"} {
+		if got := euro(v); got != want {
+			t.Fatalf("euro(%v) = %q, want %q", v, got, want)
+		}
+	}
+}
