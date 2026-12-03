@@ -664,3 +664,127 @@ func TestUnreachableWholeBlockStaysSilent(t *testing.T) {
 		t.Fatalf("announced a finished block: %q", got)
 	}
 }
+
+func TestGraphColorsByLevel(t *testing.T) {
+	// warmup: bands from the window itself. 1.26 is expensive for this
+	// day (yellow), 0.51 cheap (green); never the ticker's rise/fall {r}
+	prices := cat(repeat(0.90, 36), repeat(1.26, 8), repeat(0.51, 16))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	f.msg("#bvs", "!stroom")
+	got := f.take()
+	top := got[1] + got[2]
+	if !strings.Contains(top, "{y}") || !strings.Contains(top, "{g}") || strings.Contains(top, "{r}") {
+		t.Fatalf("graph colors = %q", got[1:3])
+	}
+	// with a 30d baseline (mean 0.25 sd 0.05) the 1.26 hours are alert
+	// level red and the whole day is far from green
+	store := storage.NewMemory()
+	seedHistory(t, store, at(9, 0), 8)
+	f = newFixture(t, store, at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	f.take()
+	f.msg("#bvs", "!stroom")
+	got = f.take()
+	top = got[1] + got[2]
+	if !strings.Contains(top, "{R}") || strings.Contains(top, "{g}") {
+		t.Fatalf("baseline graph colors = %q", got[1:3])
+	}
+}
+
+// tomorrowBody covers 13:00 today through the end of tomorrow; hour
+// 18 of tomorrow gets peak, everything else 0.25.
+func tomorrowBody(peak float64, quarters int) string {
+	ps := repeat(0.25, 11*4+24*4)
+	ps[11*4+18*4], ps[11*4+18*4+1], ps[11*4+18*4+2], ps[11*4+18*4+3] = peak, peak, peak, peak
+	return body(at(13, 0), ps[:quarters]...)
+}
+
+func digests(sent []string) []string {
+	var out []string
+	for _, s := range alerts(sent) {
+		if strings.Contains(s, "📊") {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func TestDigestOnWeirdTomorrow(t *testing.T) {
+	store := storage.NewMemory()
+	seedHistory(t, store, at(13, 0), 8) // mean 0.25, sd 0.05
+	// hour 18 at 0.37: z 2.4, past the 2 sigma digest, below the 3
+	// sigma duur alert
+	f := newFixture(t, store, at(13, 5), response{200, tomorrowBody(0.37, 140), ""})
+	sent := f.take()
+	d := digests(sent)
+	if len(d) != 1 || !strings.Contains(d[0], "Morgen (vr 4 dec) {R}dure uren{/}") ||
+		!strings.Contains(d[0], "hoogst €0,37 om 18:00") || !strings.Contains(d[0], "30d €0,25") {
+		t.Fatalf("digest = %q (all: %q)", d, sent)
+	}
+	// header + 2 graph rows + axis, 24 bars from 00
+	if n := len(alerts(sent)); n != 4 {
+		t.Fatalf("want 4 digest lines, got %q", alerts(sent))
+	}
+	if !strings.HasPrefix(alerts(sent)[3], "#stroom|{c}00    06    12    18") {
+		t.Fatalf("axis = %q", alerts(sent)[3])
+	}
+	f.advance(time.Hour) // more polls: once per day
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("digest repeated: %q", got)
+	}
+	if err := f.saver.FlushSync(); err != nil {
+		t.Fatal(err)
+	}
+	g := newFixture(t, store, at(14, 30), response{200, tomorrowBody(0.37, 140), ""})
+	if got := alerts(g.take()); len(got) != 0 {
+		t.Fatalf("digest repeated after restart: %q", got)
+	}
+}
+
+func TestDigestCheapTomorrow(t *testing.T) {
+	store := storage.NewMemory()
+	seedHistory(t, store, at(13, 0), 8)
+	f := newFixture(t, store, at(13, 5), response{200, tomorrowBody(0.12, 140), ""}) // z -2.6
+	if d := digests(f.take()); len(d) != 1 || !strings.Contains(d[0], "{g}goedkope uren{/}") ||
+		!strings.Contains(d[0], "laagst €0,12 om 18:00") {
+		t.Fatalf("digest = %q", d)
+	}
+}
+
+func TestNoDigestWhenNormalIncompleteOrWarmup(t *testing.T) {
+	store := storage.NewMemory()
+	seedHistory(t, store, at(13, 0), 8)
+	// normal day (z 1.6): nothing
+	f := newFixture(t, store, at(13, 5), response{200, tomorrowBody(0.33, 140), ""})
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("digest on a normal day: %q", got)
+	}
+	// tomorrow only up to 20:00: wait for the rest
+	store = storage.NewMemory()
+	seedHistory(t, store, at(13, 0), 8)
+	f = newFixture(t, store, at(13, 5), response{200, tomorrowBody(0.37, 11*4+20*4), ""})
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("digest on partial data: %q", got)
+	}
+	f.resp = response{200, tomorrowBody(0.37, 140), ""}
+	f.advance(16 * time.Minute)
+	if d := digests(f.take()); len(d) != 1 {
+		t.Fatalf("digest after completion = %q", d)
+	}
+	// warmup: no baseline, no digest
+	f = newFixture(t, storage.NewMemory(), at(13, 5), response{200, tomorrowBody(0.9, 140), ""})
+	if got := digests(f.take()); len(got) != 0 {
+		t.Fatalf("digest during warmup: %q", got)
+	}
+}
+
+func TestDigestWaitsUntilJoined(t *testing.T) {
+	store := storage.NewMemory()
+	seedHistory(t, store, at(13, 0), 8)
+	f := newFixture(t, store, at(13, 5), response{200, tomorrowBody(0.37, 140), ""}, notJoined)
+	f.advance(2 * time.Minute)
+	f.joined = true
+	f.advance(time.Minute)
+	if d := digests(f.take()); len(d) != 1 {
+		t.Fatalf("pending digest = %q", d)
+	}
+}

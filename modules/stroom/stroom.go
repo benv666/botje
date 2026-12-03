@@ -101,6 +101,28 @@
 // across midnight) without re-announcing it. The state is checked by a
 // tick at every whole minute (aligned, so "over 60 minuten" says 60),
 // which also pushes the prometheus gauges.
+//
+// # Tomorrow digest
+//
+// When tomorrow's prices land (around 13:00) and tomorrow is "weird",
+// tomorrow's 24h graph is posted to the alert channels, once per day
+// (key digest, survives restarts, delivery-aware like the alerts).
+// Weird = some HOURLY average of tomorrow sits at stroom_digest_sigma
+// (default 2, 0 = off) above or below the 30-day mean (Bram: "only when
+// there is weird data, relatively expensive or cheap"). Hourly, not
+// quarterly: one odd quarter is not a weird day, and hourly is what the
+// graph shows. 2 sigma on the low side is rarely reachable (the right
+// tail inflates sigma and taxes keep the all-in price up), so cheap
+// digests mean genuinely cheap days. Needs the warmup like duur alerts.
+//
+// # Bar colors
+//
+// Graph bars are colored by price LEVEL, the same bands as the current
+// price (green cheap at -1 sigma, yellow +1, red at alert sigma, cyan
+// negative), not by direction like the ticker graphs: for electricity
+// "when is it cheap" is the question, rise/fall green/red put green on
+// the expensive climb. During the warmup the bands come from the graph
+// window itself, so the colors still mean cheap/expensive for that day.
 package stroom
 
 import (
@@ -193,6 +215,7 @@ type Module struct {
 	polling  bool
 	waiters  []func(ok bool)
 	pruned   string // local date of the last prune
+	digest   string // local date of tomorrow last digest-checked
 	pollGen  int
 	unloaded bool
 }
@@ -231,6 +254,7 @@ func (m *Module) Load(ctx *module.Context) error {
 	ctx.Conf.CreateString("stroom_alert_channels", "#stroom")
 	ctx.Conf.CreateFloat("stroom_alert_sigma", 3)
 	ctx.Conf.CreateInt("stroom_warn_minutes", 60)
+	ctx.Conf.CreateFloat("stroom_digest_sigma", 2)
 
 	m.prices = make(map[int64]quarter)
 	rows, err := ctx.Store.GetAll(m.Name())
@@ -248,6 +272,8 @@ func (m *Module) Load(ctx *module.Context) error {
 			}
 		case name == "alerts":
 			_ = json.Unmarshal(raw, &m.blocks)
+		case name == "digest":
+			_ = json.Unmarshal(raw, &m.digest)
 		}
 	}
 	ctx.Cmd.Register(m.Name(), "stroom", m.cbStroom)
@@ -342,6 +368,7 @@ func (m *Module) poll(done func(ok bool)) {
 				m.etag = res.Headers.Get("ETag")
 			}
 		}
+		m.checkDigest() // before detect: the graph, then its alerts
 		m.detect()
 		_, ok := m.current()
 		w := m.waiters
@@ -689,6 +716,7 @@ func (m *Module) tick() {
 		m.markBlocks()
 	}
 	m.blocks = keep
+	m.checkDigest()
 	m.deliver()
 	m.prune()
 	m.pushMetrics()
@@ -831,16 +859,27 @@ func (m *Module) reply(channel string) {
 // priceColor tags the current price: red at alert level, yellow above
 // one sigma, green below minus one, cyan when negative.
 func priceColor(p float64, base stats, sigma float64) string {
-	switch {
-	case p < 0:
+	if !base.ready() {
+		return levelColor(p, 0, 0, sigma)
+	}
+	return levelColor(p, base.Mean, base.SD, sigma)
+}
+
+// levelColor is priceColor against any mean/sd; sd 0 = only the
+// negative band applies.
+func levelColor(p, mean, sd, sigma float64) string {
+	if p < 0 {
 		return "{C}"
-	case !base.ready():
+	}
+	if sd <= 0 {
 		return "{/}"
-	case base.z(p) >= sigma:
+	}
+	switch z := (p - mean) / sd; {
+	case z >= sigma:
 		return "{R}"
-	case base.z(p) >= 1:
+	case z >= 1:
 		return "{y}"
-	case base.z(p) <= -1:
+	case z <= -1:
 		return "{g}"
 	}
 	return "{/}"
@@ -886,7 +925,7 @@ func (m *Module) render() []string {
 		line += " | morgen nog niet bekend (rond 13:00)"
 	}
 	out := []string{line}
-	out = append(out, m.graph(now)...)
+	out = append(out, m.graph(now.Truncate(time.Hour).Unix(), math.MaxInt64, base, sigma)...)
 
 	if base.ready() {
 		out = append(out, fmt.Sprintf("30 dagen: gem %s ±%s, laagst %s (%s %s), hoogst %s (%s %s)",
@@ -902,18 +941,14 @@ func (m *Module) render() []string {
 	return out
 }
 
-// graph renders hourly averages from the current hour to the end of
-// the known data: graphRows rows of sparkline with the range on the
-// right, then an hour axis.
-func (m *Module) graph(now time.Time) []string {
-	hour := now.Truncate(time.Hour).Unix()
+// hourly averages the stored prices per hour from from (an hour
+// start) up to to or the last known quarter, whichever is first.
+func (m *Module) hourly(from, to int64) (values []float64, hours []int64) {
 	last := int64(math.MinInt64)
 	for t := range m.prices {
 		last = max(last, t)
 	}
-	var values []float64
-	var hours []int64
-	for h := hour; h <= last; h += 3600 {
+	for h := from; h < to && h <= last; h += 3600 {
 		qs := m.between(h, h+3600)
 		if len(qs) == 0 {
 			// a null hour mid-list (source outage): carry the previous
@@ -932,6 +967,14 @@ func (m *Module) graph(now time.Time) []string {
 		values = append(values, sum/float64(len(qs)))
 		hours = append(hours, h)
 	}
+	return values, hours
+}
+
+// graph renders hourly averages over [from, to): graphRows rows of
+// sparkline colored by price level, the range on the right, then an
+// hour axis.
+func (m *Module) graph(from, to int64, base stats, sigma float64) []string {
+	values, hours := m.hourly(from, to)
 	if len(values) == 0 {
 		return nil
 	}
@@ -939,7 +982,13 @@ func (m *Module) graph(now time.Time) []string {
 	for _, v := range values {
 		lo, hi = math.Min(lo, v), math.Max(hi, v)
 	}
-	rows := format.Sparkline(values, graphRows)
+	mean, sd := base.Mean, base.SD
+	if !base.ready() {
+		mean, sd = meanSD(values)
+	}
+	rows := format.SparklineColored(values, graphRows, func(i int) string {
+		return levelColor(values[i], mean, sd, sigma)
+	})
 	rows[0] += "{/} " + euro(hi)
 	rows[len(rows)-1] += "{/} " + euro(lo)
 
@@ -959,6 +1008,89 @@ func (m *Module) graph(now time.Time) []string {
 		copy(axis[i:], []rune(fmt.Sprintf("%02d", time.Unix(hours[i], 0).In(m.loc()).Hour())))
 	}
 	return append(rows, "{c}"+strings.TrimRight(string(axis), " ")+"{/} uur (uurgemiddelde)")
+}
+
+func meanSD(vs []float64) (mean, sd float64) {
+	if len(vs) < 2 {
+		return 0, 0
+	}
+	for _, v := range vs {
+		mean += v
+	}
+	mean /= float64(len(vs))
+	for _, v := range vs {
+		sd += (v - mean) * (v - mean)
+	}
+	return mean, math.Sqrt(sd / float64(len(vs)-1))
+}
+
+var weekdaysNL = []string{"zo", "ma", "di", "wo", "do", "vr", "za"}
+
+// checkDigest posts tomorrow's graph once, when tomorrow is complete
+// and weird (see the package doc). The day is only marked done once it
+// was judged normal or the post was delivered.
+func (m *Module) checkDigest() {
+	th := m.ctx.Conf.Float("stroom_digest_sigma")
+	if th <= 0 {
+		return
+	}
+	now := m.now().In(m.loc())
+	y, mo, d := now.Date()
+	start := time.Date(y, mo, d+1, 0, 0, 0, 0, m.loc())
+	end := time.Date(y, mo, d+2, 0, 0, 0, 0, m.loc())
+	day := start.Format("2006-01-02")
+	if m.digest == day {
+		return
+	}
+	if _, complete := m.prices[end.Unix()-quarterSec]; !complete {
+		return // not published yet (or only partly)
+	}
+	base := m.baseline()
+	if !base.ready() {
+		return
+	}
+	values, hours := m.hourly(start.Unix(), end.Unix())
+	hiI, loI := 0, 0
+	for i, v := range values {
+		if v > values[hiI] {
+			hiI = i
+		}
+		if v < values[loI] {
+			loI = i
+		}
+	}
+	high, low := base.z(values[hiI]) >= th, base.z(values[loI]) <= -th
+	if !high && !low {
+		m.markDigest(day) // normal day: checked, nothing to say
+		return
+	}
+	chans := m.reachable()
+	if len(chans) == 0 {
+		return // retry next tick, tomorrow stays tomorrow until midnight
+	}
+	title := "{g}goedkope uren{/}"
+	switch {
+	case high && low:
+		title = "{y}grote prijsverschillen{/}"
+	case high:
+		title = "{R}dure uren{/}"
+	}
+	dayMean, _ := meanSD(values)
+	lines := []string{fmt.Sprintf("📊 Morgen (%s %s) %s: gem %s (30d %s), laagst %s om %s, hoogst %s om %s",
+		weekdaysNL[start.Weekday()], m.date(start.Unix()), title, euro(dayMean), euro(base.Mean),
+		euro(values[loI]), m.clock(hours[loI]), euro(values[hiI]), m.clock(hours[hiI]))}
+	lines = append(lines, m.graph(start.Unix(), end.Unix(), base, m.ctx.Conf.Float("stroom_alert_sigma"))...)
+	for _, ch := range chans {
+		for _, l := range lines {
+			m.ctx.Privmsg(ch, l)
+		}
+	}
+	m.markDigest(day)
+}
+
+func (m *Module) markDigest(day string) {
+	m.digest = day
+	m.ctx.Saver.Mark(m.Name(), "digest", func() any { return m.digest })
 }
 
 func splitList(s string) []string {
