@@ -79,19 +79,34 @@
 //  1. announce, as soon as a poll reveals it (usually around 13:00 for
 //     tomorrow, when the day-ahead prices appear);
 //  2. warn, stroom_warn_minutes (60) before it starts, skipped when the
-//     announce itself came less than that ahead;
-//  3. end, when the block is over and the next quarter is known. If the
-//     data just stops (tomorrow never published) the block ends silently
-//     an hour later instead of claiming prices went down.
+//     announce came at most a poll interval (15min) more than that
+//     ahead: "om 13:00 dure stroom" at 11:45 needs no echo at 12:00;
+//  3. end, when the block is over and the next quarter is known.
+//
+// A message counts as sent only when it can actually be delivered: the
+// core silently drops everything before the IRC welcome and to channels
+// the bot is not in, and the first poll lands within a second of Load,
+// long before the bot has joined #stroom after a restart. So blocks are
+// stored with Announced == 0 and deliver() sends what is due once
+// ctx.InChannel says an alert channel is reachable (review finding
+// 2026-12-03: alerts found at startup were marked sent and lost). What
+// is still undelivered after its moment passes is dropped silently
+// instead of posted late: no warning after the block started, no end
+// message more than endGrace after the end (a bot back up at 20:00
+// must not say "kost weer geld: nu" with the 14:00 price). That also
+// covers data that just stops (tomorrow never published): no follow-up
+// quarter, so no end claim, closed after endGrace.
 //
 // Later polls update a known block (tomorrow's data can extend one
 // across midnight) without re-announcing it. The state is checked by a
-// once-a-minute tick, which also pushes the prometheus gauges.
+// tick at every whole minute (aligned, so "over 60 minuten" says 60),
+// which also pushes the prometheus gauges.
 package stroom
 
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -115,9 +130,9 @@ const (
 	warmupQuarters = 7 * 96
 	// mergeGap joins blocks separated by at most this much.
 	mergeGap = 30 * 60
-	// staleEnd: a block whose follow-up quarter is still unknown this
-	// long after its end is closed without a message.
-	staleEnd = time.Hour
+	// endGrace: an end message later than this after the block's end
+	// is dropped (bot was down, data stopped): late news is wrong news.
+	endGrace = 15 * time.Minute
 	// pollOffset lands polls just after a quarter boundary, when the
 	// API's cache has rolled over.
 	pollOffset = 30 * time.Second
@@ -141,7 +156,7 @@ type block struct {
 	Z         float64 `json:"z"` // peak sigma at detection, duur only
 	Warned    bool    `json:"warned"`
 	Ended     bool    `json:"ended"`
-	Announced int64   `json:"announced"`
+	Announced int64   `json:"announced"` // unix; 0 = not delivered yet
 }
 
 const (
@@ -199,6 +214,9 @@ func (m *Module) loc() *time.Location {
 		if l, err := time.LoadLocation("Europe/Amsterdam"); err == nil {
 			m.Loc = l
 		} else {
+			// the Dockerfile ships tzdata; without it every clock and
+			// day boundary would silently be UTC
+			slog.Warn("stroom: no Europe/Amsterdam tzdata, using local time", "err", err)
 			m.Loc = time.Local
 		}
 	}
@@ -307,7 +325,7 @@ func (m *Module) poll(done func(ok bool)) {
 	if m.etag != "" {
 		opts.Headers["If-None-Match"] = m.etag
 	}
-	m.fetch(apiURL, opts, func(res fetch.Result) {
+	started := m.fetch(apiURL, opts, func(res fetch.Result) {
 		m.polling = false
 		if m.unloaded {
 			return
@@ -332,6 +350,17 @@ func (m *Module) poll(done func(ok bool)) {
 			fn(ok)
 		}
 	})
+	if !started {
+		// single-flight refused (same url already in flight): do not
+		// stay "polling" forever, that froze every later poll and left
+		// !stroom waiters unanswered
+		m.polling = false
+		w := m.waiters
+		m.waiters = nil
+		for _, fn := range w {
+			fn(false)
+		}
+	}
 }
 
 // schedulePoll re-polls just after the next quarter boundary.
@@ -518,29 +547,26 @@ func (m *Module) detect() {
 	changed := false
 	for _, f := range found {
 		if old := m.known(f); old != nil {
-			if f.End != old.End || f.Peak != old.Peak {
-				// tomorrow's data can extend a block past midnight;
-				// keep the original start (it may be in the past now)
-				old.End = f.End
-				if (f.Kind == kindHigh && f.Peak > old.Peak) || (f.Kind == kindNeg && f.Peak < old.Peak) {
-					old.Peak, old.PeakAt, old.Z = f.Peak, f.PeakAt, f.Z
-				}
+			// tomorrow's data can extend a block past midnight; keep
+			// the original start (it may be in the past now). f only
+			// sees the quarters from now on, so its peak is compared,
+			// not copied: a past peak is still the peak.
+			if f.End != old.End {
+				old.End, changed = f.End, true
+			}
+			if (f.Kind == kindHigh && f.Peak > old.Peak) || (f.Kind == kindNeg && f.Peak < old.Peak) {
+				old.Peak, old.PeakAt, old.Z = f.Peak, f.PeakAt, f.Z
 				changed = true
 			}
 			continue
 		}
-		f.Announced = now
-		lead := time.Duration(f.Start-now) * time.Second
-		if lead <= m.warnLead()+quarterSec*time.Second {
-			f.Warned = true // the announce is close enough to be the warning
-		}
-		m.blocks = append(m.blocks, f)
-		m.alert(m.announceText(f, base))
+		m.blocks = append(m.blocks, f) // Announced 0: deliver() posts it
 		changed = true
 	}
 	if changed {
 		m.markBlocks()
 	}
+	m.deliver()
 }
 
 // known finds a live stored block of the same kind overlapping (or
@@ -563,15 +589,84 @@ func (m *Module) markBlocks() {
 	m.ctx.Saver.Mark(m.Name(), "alerts", func() any { return m.blocks })
 }
 
-func (m *Module) alert(msg string) {
+// reachable lists the alert channels a message would actually arrive
+// in right now (see the package doc on delivery).
+func (m *Module) reachable() []string {
+	var out []string
 	for _, ch := range splitList(m.ctx.Conf.String("stroom_alert_channels")) {
-		m.ctx.Privmsg(ch, msg)
+		if m.ctx.InChannel == nil || m.ctx.InChannel(ch) {
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+// deliver walks the alert state machine: announce, warn, end, each sent
+// once and only when reachable, dropped silently when its moment passed.
+func (m *Module) deliver() {
+	now := m.now()
+	nowU := now.Unix()
+	chans := m.reachable()
+	send := func(msg string) {
+		for _, ch := range chans {
+			m.ctx.Privmsg(ch, msg)
+		}
+	}
+	can := len(chans) > 0
+	changed := false
+	var base *stats
+	for _, b := range m.blocks {
+		if b.Ended {
+			continue
+		}
+		start := time.Unix(b.Start, 0)
+		if b.Announced == 0 {
+			if nowU >= b.End {
+				b.Announced, b.Warned, b.Ended, changed = nowU, true, true, true
+				continue // over before anyone could hear about it
+			}
+			if !can {
+				continue
+			}
+			if base == nil {
+				st := m.baseline()
+				base = &st
+			}
+			b.Announced, changed = nowU, true
+			if start.Sub(now) <= m.warnLead()+quarterSec*time.Second {
+				b.Warned = true // close enough: the announce is the warning
+			}
+			send(m.announceText(b, *base))
+		}
+		if !b.Warned {
+			switch {
+			case !now.Before(start):
+				b.Warned, changed = true, true // too late to warn
+			case can && !now.Before(start.Add(-m.warnLead())):
+				b.Warned, changed = true, true
+				send(m.warnText(b))
+			}
+		}
+		if nowU >= b.End {
+			next, known := m.prices[b.End]
+			switch {
+			case now.Sub(time.Unix(b.End, 0)) > endGrace:
+				b.Ended, changed = true, true // late news is wrong news
+			case known && can:
+				b.Ended, changed = true, true
+				send(m.endText(b, next))
+			}
+		}
+	}
+	if changed {
+		m.markBlocks()
 	}
 }
 
-// scheduleTick runs tick once a minute.
+// scheduleTick runs tick at every whole minute.
 func (m *Module) scheduleTick() {
-	m.ctx.Sched.After(time.Minute, func() {
+	now := m.now()
+	m.ctx.Sched.After(now.Truncate(time.Minute).Add(time.Minute).Sub(now), func() {
 		if m.unloaded {
 			return
 		}
@@ -580,42 +675,21 @@ func (m *Module) scheduleTick() {
 	})
 }
 
-// tick sends due warnings and end messages, prunes, pushes metrics.
+// tick delivers due alerts, forgets old ones, prunes, pushes metrics.
 func (m *Module) tick() {
-	now := m.now()
-	nowU := now.Unix()
-	changed := false
+	nowU := m.now().Unix()
 	keep := m.blocks[:0]
 	for _, b := range m.blocks {
 		if b.Ended && nowU-b.End > 2*86400 {
-			changed = true
-			continue // forget old history
-		}
-		keep = append(keep, b)
-		if b.Ended {
 			continue
 		}
-		start := time.Unix(b.Start, 0)
-		if !b.Warned && !now.Before(start.Add(-m.warnLead())) && now.Before(start) {
-			b.Warned = true
-			changed = true
-			m.alert(m.warnText(b))
-		}
-		if nowU >= b.End {
-			next, known := m.prices[b.End]
-			switch {
-			case known:
-				b.Ended, changed = true, true
-				m.alert(m.endText(b, next))
-			case now.Sub(time.Unix(b.End, 0)) >= staleEnd:
-				b.Ended, changed = true, true // data stopped; say nothing
-			}
-		}
+		keep = append(keep, b)
 	}
-	m.blocks = keep
-	if changed {
+	if len(keep) != len(m.blocks) {
 		m.markBlocks()
 	}
+	m.blocks = keep
+	m.deliver()
 	m.prune()
 	m.pushMetrics()
 }
@@ -677,6 +751,10 @@ func (m *Module) span(b *block) string {
 
 // euro renders a price Dutch style in cents precision: €1,09 / -€0,03.
 func euro(v float64) string {
+	v = math.Round(v*100) / 100 // no "-€0,00" for -0.004
+	if v == 0 {
+		v = 0 // rounding -0.004 gives negative zero, which fmt signs
+	}
 	sign := ""
 	if v < 0 {
 		sign, v = "-", -v
@@ -816,7 +894,9 @@ func (m *Module) render() []string {
 			euro(base.Min.Price), m.date(base.Min.From), m.clock(base.Min.From),
 			euro(base.Max.Price), m.date(base.Max.From), m.clock(base.Max.From)))
 	} else {
-		days := int(math.Ceil(float64(warmupQuarters-base.N) / 96))
+		// at least 1: enough samples with zero spread (a flat week of
+		// fixed prices) is not ready either and printed "Nog -1"
+		days := max(1, int(math.Ceil(float64(warmupQuarters-base.N)/96)))
 		out = append(out, fmt.Sprintf("Nog %d dag(en) meten voor gemiddelde, σ en prijsalarmen.", days))
 	}
 	return out
@@ -827,12 +907,23 @@ func (m *Module) render() []string {
 // right, then an hour axis.
 func (m *Module) graph(now time.Time) []string {
 	hour := now.Truncate(time.Hour).Unix()
+	last := int64(math.MinInt64)
+	for t := range m.prices {
+		last = max(last, t)
+	}
 	var values []float64
 	var hours []int64
-	for h := hour; ; h += 3600 {
+	for h := hour; h <= last; h += 3600 {
 		qs := m.between(h, h+3600)
 		if len(qs) == 0 {
-			break
+			// a null hour mid-list (source outage): carry the previous
+			// value instead of cutting the graph off there
+			if len(values) == 0 {
+				continue
+			}
+			values = append(values, values[len(values)-1])
+			hours = append(hours, h)
+			continue
 		}
 		sum := 0.0
 		for _, q := range qs {
@@ -852,15 +943,20 @@ func (m *Module) graph(now time.Time) []string {
 	rows[0] += "{/} " + euro(hi)
 	rows[len(rows)-1] += "{/} " + euro(lo)
 
-	// axis: a label at the start and every 6th hour, never overlapping
+	// axis: every 6th hour, plus the start unless a 6th-hour label sits
+	// too close to it (at 22:xx the start label used to eat the "00")
 	axis := []rune(strings.Repeat(" ", len(values)+2))
-	next := 0
+	var at []int
 	for i, h := range hours {
-		hr := time.Unix(h, 0).In(m.loc()).Hour()
-		if i >= next && (i == 0 || hr%6 == 0) {
-			copy(axis[i:], []rune(fmt.Sprintf("%02d", hr)))
-			next = i + 3
+		if time.Unix(h, 0).In(m.loc()).Hour()%6 == 0 {
+			at = append(at, i)
 		}
+	}
+	if len(at) == 0 || at[0] >= 3 {
+		at = append([]int{0}, at...)
+	}
+	for _, i := range at {
+		copy(axis[i:], []rune(fmt.Sprintf("%02d", time.Unix(hours[i], 0).In(m.loc()).Hour())))
 	}
 	return append(rows, "{c}"+strings.TrimRight(string(axis), " ")+"{/} uur (uurgemiddelde)")
 }

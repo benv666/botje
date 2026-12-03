@@ -11,6 +11,7 @@ import (
 	"go-botje/internal/bus"
 	"go-botje/internal/conf"
 	"go-botje/internal/fetch"
+	"go-botje/internal/format"
 	"go-botje/internal/irc/cmd"
 	"go-botje/internal/module"
 	"go-botje/internal/sched"
@@ -107,13 +108,20 @@ type fixture struct {
 	sent  []string
 	resp  response
 	reqs  []fetch.Options
+	// joined answers ctx.InChannel; refuse makes fetch report the url
+	// as already in flight (single-flight) without calling back
+	joined bool
+	refuse bool
 }
 
 func at(h, min int) time.Time { return time.Date(2026, 12, 3, h, min, 0, 0, ams) }
 
-func newFixture(t *testing.T, store storage.Store, clk time.Time, resp response) *fixture {
+func newFixture(t *testing.T, store storage.Store, clk time.Time, resp response, opts ...func(*fixture)) *fixture {
 	t.Helper()
-	f := &fixture{clk: clk, resp: resp, store: store}
+	f := &fixture{clk: clk, resp: resp, store: store, joined: true}
+	for _, o := range opts {
+		o(f)
+	}
 	f.cmds = cmd.New()
 	f.cf = conf.New()
 	f.sch = sched.New(func() time.Time { return f.clk })
@@ -127,6 +135,9 @@ func newFixture(t *testing.T, store storage.Store, clk time.Time, resp response)
 			h[k] = v
 		}
 		opts.Headers = h
+		if f.refuse {
+			return false
+		}
 		f.reqs = append(f.reqs, opts)
 		r := f.resp
 		hdr := http.Header{}
@@ -145,7 +156,8 @@ func newFixture(t *testing.T, store storage.Store, clk time.Time, resp response)
 	b.RegisterEvent("IRC_PRIVMSG")
 	err := f.m.Load(&module.Context{
 		Bus: b, Cmd: f.cmds, Conf: f.cf, Store: store, Sched: f.sch, Saver: f.saver,
-		Privmsg: func(ch, msg string) { f.sent = append(f.sent, ch+"|"+msg) },
+		Privmsg:   func(ch, msg string) { f.sent = append(f.sent, ch+"|"+msg) },
+		InChannel: func(string) bool { return f.joined },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -480,9 +492,160 @@ func TestPruneOldDays(t *testing.T) {
 }
 
 func TestEuro(t *testing.T) {
-	for v, want := range map[float64]string{1.08569: "€1,09", -0.034: "-€0,03", 0: "€0,00"} {
+	for v, want := range map[float64]string{1.08569: "€1,09", -0.034: "-€0,03", 0: "€0,00", -0.004: "€0,00"} {
 		if got := euro(v); got != want {
 			t.Fatalf("euro(%v) = %q, want %q", v, got, want)
 		}
+	}
+}
+
+func notJoined(f *fixture) { f.joined = false }
+
+func TestAlertWaitsUntilJoined(t *testing.T) {
+	// the first poll lands before the bot is in #stroom: the core would
+	// drop the announce, so it must stay pending, not be marked sent
+	prices := cat(repeat(0.2, 16), repeat(-0.1, 4), repeat(0.2, 8))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""}, notJoined)
+	if got := f.take(); len(got) != 0 {
+		t.Fatalf("sent while not joined: %q", got)
+	}
+	f.advance(time.Minute)
+	f.joined = true
+	f.advance(time.Minute)
+	if got := alerts(f.take()); len(got) != 1 || !strings.Contains(got[0], "Negatieve stroomprijs") {
+		t.Fatalf("pending announce = %q", got)
+	}
+}
+
+func TestMissedWarningAndEndStaySilent(t *testing.T) {
+	// not joined from announce until after the block: no stale warning
+	// once it started, no late end; announce still goes out while the
+	// block runs
+	prices := cat(repeat(0.2, 16), repeat(-0.1, 4), repeat(0.9, 28))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	f.take()
+	f.joined = false
+	f.advance(4*time.Hour + 10*time.Minute) // 13:15, block running
+	f.joined = true
+	f.advance(time.Minute)
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("stale warning: %q", got)
+	}
+	f.joined = false
+	f.advance(time.Hour) // 14:16: end due but unreachable
+	f.joined = true
+	f.advance(15 * time.Minute) // past endGrace
+	if got := alerts(f.take()); len(got) != 0 {
+		t.Fatalf("late end: %q", got)
+	}
+	if !f.m.blocks[0].Ended {
+		t.Fatal("block never closed")
+	}
+}
+
+func TestLateEndAfterDowntime(t *testing.T) {
+	// block ended 14:00 while the bot was down; back at 20:00 it must not
+	// post "kost weer geld: nu" with the 14:00 price
+	store := storage.NewMemory()
+	prices := cat(repeat(0.2, 16), repeat(-0.1, 4), repeat(0.9, 28))
+	f := newFixture(t, store, at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	f.take()
+	if err := f.saver.FlushSync(); err != nil {
+		t.Fatal(err)
+	}
+	g := newFixture(t, store, at(20, 0), response{})
+	g.advance(2 * time.Minute)
+	if got := alerts(g.take()); len(got) != 0 {
+		t.Fatalf("late end after downtime: %q", got)
+	}
+}
+
+func TestFetchRefusedDoesNotFreeze(t *testing.T) {
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), 0.3, 0.3), ""},
+		func(f *fixture) { f.refuse = true })
+	f.msg("#bvs", "!stroom")
+	if got := f.take(); len(got) != 1 || !strings.Contains(got[0], "Geen stroomprijzen") {
+		t.Fatalf("waiter unanswered: %q", got)
+	}
+	f.refuse = false
+	f.advance(16 * time.Minute)
+	if len(f.reqs) == 0 {
+		t.Fatal("polling froze after one refused fetch")
+	}
+}
+
+func TestTickAlignedWarning(t *testing.T) {
+	// loaded at :37 seconds: the warning still says 60, not 59
+	prices := cat(repeat(0.2, 16), repeat(-0.1, 4), repeat(0.2, 8))
+	f := newFixture(t, storage.NewMemory(), at(9, 5).Add(37*time.Second), response{200, body(at(9, 0), prices...), ""})
+	f.take()
+	// one-second steps: the minute-stepping advance would hide the drift
+	for end := at(12, 1); f.clk.Before(end); {
+		f.clk = f.clk.Add(time.Second)
+		f.sch.RunDue()
+	}
+	if got := alerts(f.take()); len(got) != 1 || !strings.Contains(got[0], "Over 60 minuten") {
+		t.Fatalf("warning = %q", got)
+	}
+}
+
+func TestOngoingBlockNoChurn(t *testing.T) {
+	// peak in the past, later polls see a lower peak: nothing to save
+	prices := cat(repeat(-0.3, 2), repeat(-0.1, 4), repeat(0.2, 8))
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	f.take()
+	f.clk = at(9, 35)
+	if err := f.saver.FlushSync(); err != nil {
+		t.Fatal(err)
+	}
+	f.m.detect()
+	if n := f.saver.Dirty(); n != 0 {
+		t.Fatalf("alerts re-marked dirty without a change (%d dirty)", n)
+	}
+	if f.m.blocks[0].Peak != -0.3 {
+		t.Fatalf("past peak lost: %+v", f.m.blocks[0])
+	}
+}
+
+func TestWarmupNeverNegative(t *testing.T) {
+	store := storage.NewMemory()
+	rows := map[string][]quarter{}
+	for ts := at(9, 0).AddDate(0, 0, -8).Unix(); ts < at(9, 0).Unix(); ts += quarterSec {
+		day := time.Unix(ts, 0).In(ams).Format("2006-01-02")
+		rows[day] = append(rows[day], quarter{From: ts, Price: 0.25}) // zero spread
+	}
+	for d, qs := range rows {
+		_ = store.Put("stroom", "day "+d, qs)
+	}
+	f := newFixture(t, store, at(9, 5), response{200, body(at(9, 0), 0.25, 0.25), ""})
+	f.msg("#bvs", "!stroom")
+	got := f.take()
+	if !strings.Contains(got[len(got)-1], "Nog 1 dag") {
+		t.Fatalf("warmup line = %q", got[len(got)-1])
+	}
+}
+
+func TestGraphCarriesGapAndMidnightLabel(t *testing.T) {
+	// 22:00-23:00 known, 23:00 hour null (outage), 00:00-02:00 known:
+	// four bars, not one; the axis keeps the 00
+	prices := cat(repeat(0.3, 4), repeat(0.5, 8))
+	b := body(at(22, 0), prices...)
+	var r map[string]any
+	_ = json.Unmarshal([]byte(b), &r)
+	ps := r["prices"].([]any)
+	gap := body(at(22, 0).Add(2*time.Hour), repeat(0.5, 8)...)
+	var r2 map[string]any
+	_ = json.Unmarshal([]byte(gap), &r2)
+	r["prices"] = append(ps[:4], r2["prices"].([]any)...)
+	full, _ := json.Marshal(r)
+	f := newFixture(t, storage.NewMemory(), at(22, 10), response{200, string(full), ""})
+	f.msg("#bvs", "!stroom")
+	got := f.take()
+	bars := format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])
+	if n := len([]rune(bars)); n != 4 {
+		t.Fatalf("graph has %d bars, want 4: %q", n, got[1:3])
+	}
+	if !strings.Contains(got[3], "00") {
+		t.Fatalf("midnight label lost: %q", got[3])
 	}
 }
