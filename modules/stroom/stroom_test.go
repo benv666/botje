@@ -982,3 +982,42 @@ func TestAxisSuffixDroppedWhenFull(t *testing.T) {
 		t.Fatalf("axis = %q", got[3])
 	}
 }
+
+func TestStroomWidthHostileInput(t *testing.T) {
+	// a full known day (00:00-24:00): hours = 24 bars, half hours = 48
+	// (the 80 default), quarters = 96. Every reply must be the normal 5
+	// lines with every graph row under the IRC line limit
+	store := storage.NewMemory()
+	storeDay(t, store, at(0, 0), at(15, 0), 0.3)
+	f := newFixture(t, store, at(15, 5), response{200, body(at(15, 0), repeat(0.6, 36)...), ""})
+	for _, tc := range []struct {
+		arg  string
+		bars int
+	}{
+		{"-5", 24}, {"-9223372036854775808", 24}, {"0", 24}, // nothing fits: hours
+		{"9223372036854775807", 96}, {"1000000", 96}, // no upper bound needed: bytes cap it
+		{"+120", 96}, {"  120  ", 96}, // Atoi-valid spellings
+		{"99999999999999999999999", 48},                          // overflows int: ignored
+		{"120abc", 48}, {"1_000", 48}, {"0x80", 48}, {"1e3", 48}, // not base-10 ints: ignored
+		{"１２０", 48}, {"١٢٠", 48}, // unicode digits: ignored
+		{"💩", 48}, {"\x00\x01\x02", 48}, {"\xff\xfe", 48}, // binary and invalid utf-8
+		{"120 extra", 48}, {strings.Repeat("9", 5000), 48},
+		{"{R}", 48}, {"%s%n", 48},
+	} {
+		f.msg("#bvs", "!stroom "+tc.arg)
+		got := f.take()
+		if len(got) != 5 {
+			t.Fatalf("%q: %d lines: %q", tc.arg, len(got), got)
+		}
+		bars := len([]rune(format.Strip(strings.SplitN(strings.TrimPrefix(got[2], "#bvs|"), " ", 2)[0])))
+		if bars != tc.bars {
+			t.Fatalf("%q: %d bars, want %d", tc.arg, bars, tc.bars)
+		}
+		for _, l := range got[1:4] {
+			row := strings.TrimPrefix(l, "#bvs|")
+			if len(row) > maxRowBytes || len(format.ToIRC(row)) > maxRowBytes {
+				t.Fatalf("%q: row of %d bytes", tc.arg, len(format.ToIRC(row)))
+			}
+		}
+	}
+}
