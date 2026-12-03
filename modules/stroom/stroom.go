@@ -518,9 +518,6 @@ func (m *Module) detect() {
 	changed := false
 	for _, f := range found {
 		if old := m.known(f); old != nil {
-			if old.Ended {
-				continue
-			}
 			if f.End != old.End || f.Peak != old.Peak {
 				// tomorrow's data can extend a block past midnight;
 				// keep the original start (it may be in the past now)
@@ -546,11 +543,12 @@ func (m *Module) detect() {
 	}
 }
 
-// known finds a stored block of the same kind overlapping (or within
-// mergeGap of) b.
+// known finds a live stored block of the same kind overlapping (or
+// within mergeGap of) b. Ended blocks never match: a fresh block right
+// after one that already said "weer gezakt" is news, not an update.
 func (m *Module) known(b *block) *block {
 	for _, o := range m.blocks {
-		if o.Kind == b.Kind && b.Start <= o.End+mergeGap && o.Start <= b.End+mergeGap {
+		if !o.Ended && o.Kind == b.Kind && b.Start <= o.End+mergeGap && o.Start <= b.End+mergeGap {
 			return o
 		}
 	}

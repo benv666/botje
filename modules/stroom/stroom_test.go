@@ -304,17 +304,21 @@ func TestNegativeLifecycle(t *testing.T) {
 }
 
 func TestHighNeedsWarmup(t *testing.T) {
-	prices := cat(repeat(0.25, 32), repeat(1.20, 8), repeat(0.25, 8)) // 17:00-19:00
-	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
+	// 16:45 is a shoulder (z ~2.2): below the 3 sigma seed, above the
+	// sigma-1 hysteresis, so the block starts there
+	prices := cat(repeat(0.25, 31), []float64{0.36}, repeat(1.20, 8), repeat(0.25, 8)) // 17:00-19:00
+	short := storage.NewMemory()
+	seedHistory(t, short, at(9, 0), 2) // a real sd, but only 2 days
+	f := newFixture(t, short, at(9, 5), response{200, body(at(9, 0), prices...), ""})
 	if got := alerts(f.take()); len(got) != 0 {
-		t.Fatalf("alert without history: %q", got)
+		t.Fatalf("alert during warmup: %q", got)
 	}
 
 	store := storage.NewMemory()
 	seedHistory(t, store, at(9, 0), 8)
 	f = newFixture(t, store, at(9, 5), response{200, body(at(9, 0), prices...), ""})
 	got := alerts(f.take())
-	if len(got) != 1 || !strings.Contains(got[0], "Dure stroom{/} vandaag 17:00-19:00") ||
+	if len(got) != 1 || !strings.Contains(got[0], "Dure stroom{/} vandaag 16:45-19:00") ||
 		!strings.Contains(got[0], "€1,20{/}/kWh om 17:00") || !strings.Contains(got[0], "30d gem €0,25") ||
 		!strings.Contains(got[0], "duurder dan alles") {
 		t.Fatalf("announce = %q", got)
@@ -378,6 +382,21 @@ func TestOngoingBlockSaysNu(t *testing.T) {
 	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), prices...), ""})
 	if got := alerts(f.take()); len(got) != 1 || !strings.Contains(got[0], "nu tot 10:00") {
 		t.Fatalf("announce = %q", got)
+	}
+}
+
+func TestNewBlockAfterEndedOne(t *testing.T) {
+	// negative 09:00-09:30 ends; a revised list then shows a new one
+	// from 09:45, inside the merge gap of the old block: still news
+	f := newFixture(t, storage.NewMemory(), at(9, 5), response{200, body(at(9, 0), cat(repeat(-0.1, 2), repeat(0.2, 6))...), ""})
+	f.advance(30 * time.Minute)
+	if got := alerts(f.take()); len(got) != 2 || !strings.Contains(got[1], "kost weer geld") {
+		t.Fatalf("announce+end = %q", got)
+	}
+	f.resp = response{200, body(at(9, 0), cat(repeat(-0.1, 2), repeat(0.2, 1), repeat(-0.2, 2), repeat(0.2, 4))...), ""}
+	f.advance(15 * time.Minute) // poll at 09:45:30
+	if got := alerts(f.take()); len(got) != 1 || !strings.Contains(got[0], "Negatieve stroomprijs") {
+		t.Fatalf("new block swallowed: %q", got)
 	}
 }
 
