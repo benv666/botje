@@ -84,3 +84,17 @@ func TestStrip(t *testing.T) {
 		}
 	}
 }
+
+func TestSparklineColored(t *testing.T) {
+	tags := []string{"{g}", "{g}", "{R}", "{/}"}
+	got := SparklineColored([]float64{1, 2, 8, 3}, 1, func(i int) string { return tags[i] })
+	// tags only where they change; same bars as the plain Sparkline
+	want := "{g}▁▁{R}█{/}▂"
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	plain := Strip(Sparkline([]float64{1, 2, 8, 3}, 1)[0])
+	if Strip(got[0]) != plain {
+		t.Fatalf("bars differ from Sparkline: %q vs %q", Strip(got[0]), plain)
+	}
+}

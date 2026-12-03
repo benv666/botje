@@ -11,6 +11,34 @@ var bars = []string{" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"}
 // min/max fudge when all values are equal). Row 0 of the result is the
 // top of the graph. Empty input returns ["[]"].
 func Sparkline(values []float64, rows int) []string {
+	// the Perl direction coloring: sticky across equal values, the first
+	// bar always resets
+	c := "/"
+	return sparkRender(values, rows, func(i int) string {
+		if i == 0 {
+			return "{/}"
+		}
+		switch {
+		case values[i-1] > values[i]:
+			c = "r"
+		case values[i-1] < values[i]:
+			c = "g"
+		}
+		return "{" + c + "}"
+	})
+}
+
+// SparklineColored is Sparkline with a caller-chosen color tag per
+// value (e.g. by price level instead of direction). colorAt(i) returns
+// a {x} tag for values[i]; a tag is emitted only where it changes. The
+// bar math is the same as Sparkline, the caller closes the color.
+func SparklineColored(values []float64, rows int, colorAt func(i int) string) []string {
+	return sparkRender(values, rows, colorAt)
+}
+
+// sparkRender is the shared bar math. colorAt is called once per value,
+// in order, before that value's bars are drawn.
+func sparkRender(values []float64, rows int, colorAt func(i int) string) []string {
 	if rows <= 0 {
 		rows = 1
 	}
@@ -32,16 +60,14 @@ func Sparkline(values []float64, rows int) []string {
 	div := rowHeight / float64(len(bars)-1)
 
 	res := make([]string, rows)
-	c, lc := "/", "/"
-	p := values[0]
-	first := true
-	for _, v := range values {
-		switch {
-		case p > v:
-			c = "r"
-		case p < v:
-			c = "g"
+	last := ""
+	for vi, v := range values {
+		tag := colorAt(vi)
+		color := ""
+		if vi == 0 || tag != last {
+			color = tag
 		}
+		last = tag
 		for r := range rows {
 			rowMin := minV + float64(r)*rowHeight
 			i := int(math.Trunc((v-rowMin)/div + 0.5)) // perl int(): toward zero
@@ -57,17 +83,8 @@ func Sparkline(values []float64, rows int) []string {
 			if r == 0 && i == 0 {
 				i = 1 // bottom line always shows something
 			}
-			color := ""
-			if first {
-				color = "{/}"
-			} else if lc != c {
-				color = "{" + c + "}"
-			}
 			res[rows-r-1] += color + bars[i]
 		}
-		first = false
-		lc = c
-		p = v
 	}
 	return res
 }
